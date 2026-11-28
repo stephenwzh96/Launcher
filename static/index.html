@@ -427,6 +427,14 @@ function stateText(t) {
     return `Done at ${hhmm(r.finished || r.started)}${took}`;
   }
   const where = step ? `at ${step}` : "at the start";
+  // a Start of Day that held is a verdict, not a failed step: why, from its record (task_runner._hold; 29 Nov 2026)
+  if (r.state === "failed" && r.hold) {
+    const end = r.finished || r.started;
+    const ended = isToday(end) ? hhmm(end) : `${end.slice(0, 10)} ${hhmm(end)}`;
+    const today = isToday(end) ? ". No trade files today, IBKR keeps yesterday's positions" : "";
+    const exit = r.exit_code === 2 ? "" : `. The run then ended with exit ${r.exit_code}: see its log`;
+    return `HOLD at ${ended}: ${r.hold}${today}${exit}`;
+  }
   if (r.state === "failed") return `Failed ${where}, ${at}`;
   if (r.state === "stopped") {
     const silent = p && p.abandoned ? ", so it recorded nothing" : "";  // its progress file still says running

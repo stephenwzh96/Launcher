@@ -30,27 +30,54 @@ STEP_STALE_MIN = 30  # a cycle between steps this long has stopped: a run moves 
 CMD_TTL_S = 60
 CMD_TIMEOUT_S = 45
 NO_WINDOW = 0x08000000  # Windows: no console flashes up for the background command
+REASON_MAX = 240  # a HOLD's why on the page; the record keeps it whole
 
 
 def _hhmm(at: datetime | None, task: TaskConfig) -> str:
     return at.astimezone(progress.zone(task.timezone)).strftime("%H:%M") if at else ""
 
 
-def from_record(task: TaskConfig, today: date, now: datetime, holder: str) -> dict:
-    """Start of Day on `holder` for today's decision date: done (GO), failed (HOLD), running or not started."""
-    t = reminder.decision_date(today).isoformat()
+def read_record(task: TaskConfig, t: str) -> dict | None:
+    """Start of Day's record for decision date t (tasks.yaml `remind.record`): None when there is none, {} when it
+    cannot be read."""
     record = task.resolved_record(t)
-    if record is not None and record.exists():
-        try:
-            doc = json.loads(record.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            doc = {}
+    if record is None or not record.exists():
+        return None
+    try:
+        doc = json.loads(record.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def hold_reason(doc: dict) -> str | None:
+    """Why a Start of Day record holds, in one line: its `reason` (Trend's `hold`), else the refused v1 panel's
+    `v1.refused` (Trend DECISIONS 2026-11-29: refused v1 legs hold MTFA, MTFB and MTFC alike); None when it gives
+    neither. Before, the page said HOLD and never why (review, 29 Nov 2026)."""
+    v1 = doc.get("v1") if isinstance(doc.get("v1"), dict) else {}
+    why = doc.get("reason") or doc.get("hold") or (f"the v1 legs are refused: {v1['refused']}" if v1.get("refused")
+                                                    else None)
+    if not why:
+        return None
+    why = " ".join(str(why).split()).rstrip(". ")
+    return why if len(why) <= REASON_MAX else why[:REASON_MAX - 1].rstrip() + "…"
+
+
+def from_record(task: TaskConfig, today: date, now: datetime, holder: str) -> dict:
+    """Start of Day on `holder` for today's decision date: done (GO), failed (HOLD, with its why), running or not
+    started."""
+    t = reminder.decision_date(today).isoformat()
+    doc = read_record(task, t)
+    if doc is not None:
         verdict = str(doc.get("verdict") or "").upper()
         at = _hhmm(progress.when(doc.get("finished")), task)
         when = f" at {at}" if at else ""
         if verdict == "HOLD":
+            why = hold_reason(doc)
             return {"holder": holder, "state": "failed",
-                    "text": f"HOLD on the {holder}{when}: no trade files today, IBKR keeps yesterday's positions"}
+                    "text": f"HOLD on the {holder}{when}: " + (f"{why}. No trade files today" if why else
+                                                                "no trade files today")
+                            + ", IBKR keeps yesterday's positions"}
         if verdict != "GO":  # FAILED (a step stopped the run), or a record without a verdict: never a green Done
             envelope = "MTFA's envelope was written" if doc.get("envelope") else "no envelope"
             return {"holder": holder, "state": "failed",

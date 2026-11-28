@@ -21,7 +21,7 @@ about two hours earlier: the season table is in IBKR `docs/runbook.md`, "The day
 | When | What | Where |
 |---|---|---|
 | from about 09:30 | Settlements pull (scheduled) | VPS |
-| from about 09:30 | *MTFA Start of Day*: press Start. It waits for every market's close until 14:30 and writes the envelopes by 15:15; GO or HOLD | this launcher (`localhost:9000`) |
+| from about 09:30 | *MTFA Start of Day*: press Start. It waits for every market's close until 14:30, builds the six v1 macro legs all three products trade, and writes the envelopes about 75 min after the last close (about 13:50 on a normal day; the run ends about 14:05), none after 15:15; GO or HOLD. The legs are built only on the VPS: on the desktop or laptop all three HOLD unless the VPS built that day's legs (Trend `DECISIONS.md` 2026-11-29) | this launcher (`localhost:9000`) |
 | about 15:15 | *IBKR paper cycle*, first press: pre-open, books, the trade list; Telegram says it waits for approval | this launcher |
 | by about 16:15 | Approve the list on *MTFA Operations* (the Approval box), then press *Start trading* | the Operations page (port 5181), this launcher |
 | 16:25 to 08:01 | The windows: ASX 16:25, London ETFs 03:30, CME currencies 06:55, US ETFs at the close 07:40. The cycle's PC stays on and online | the cycle's PC |
@@ -36,7 +36,7 @@ Nothing runs on a schedule on the PCs: both daily tasks are started by hand (Tre
 |---|---|
 | Desktop | this launcher, Trend's dashboard (5180), the Operations page (5181), Start of Day and the cycle |
 | Laptop | the alternate PC, on a day it holds the launcher's claim ("Take over") |
-| VPS, over Tailscale | IB Gateway (paper 4002), PostgreSQL, the settlements pull, the laptop watch |
+| VPS, over Tailscale | IB Gateway (paper 4002), PostgreSQL, the settlements pull, the laptop watch; the v1 engine (`C:\V1Engine\User`), the only copy that builds the six v1 macro legs |
 
 The files the repos share, and what a missing one does: IBKR `docs/architecture.md`.
 

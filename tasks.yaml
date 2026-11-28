@@ -29,14 +29,17 @@
 
 - id: aijpmt1a-refresh
   label: MTFA Start of Day
-  summary: Fetches the data, waits for every market's close until 14:30, then writes the day's trade files for MTFA, MTFB and MTFC.
+  summary: Fetches the data, waits for every market's close until 14:30, builds the six v1 macro legs (on the VPS), then writes the day's trade files for MTFA, MTFB and MTFC.
   when: from 09:30
-  description: Free-source data, then waits for every market's close of the decision date (holidays excepted), until 14:30 Sydney at the latest, then panels, the monitoring runs and dashboards of MTFA, MTFB and MTFC, and the IBKR target envelopes of all three (MTFB's and MTFC's in their own folders).
-    Start any time from about 09:30 Sydney. Done = every envelope written; Failed with exit 2 = HOLD (no envelope at all); Failed with exit 1 = MTFA's envelope is written but a clone's is not or a dashboard export failed, or a step stopped the run. data/logs/sod_<date>.json says which.
+  description: Free-source data, then waits for every market's close of the decision date (holidays excepted), until 14:30 Sydney at the latest, then panels, the six v1 macro legs all three products trade (GR, INF and REER refreshed beside the panel steps, then TOT, MP2Y and RISK and the v1 panel; Trend DECISIONS 2026-11-29), the monitoring runs and dashboards of MTFA, MTFB and MTFC, and the IBKR target envelopes of all three (MTFB's and MTFC's in their own folders). The legs are built only on the VPS (its v1 engine, C:\V1Engine\User); on the desktop or laptop all three HOLD (the v1 panel is refused) unless the VPS built that day's legs.
+    Start any time from about 09:30 Sydney. About 90 min of work once the closes are in, the envelopes about 75 min after the last close (about 13:50 on a normal day, the run ends about 14:05), none after 15:15. Done = every envelope written; Failed with exit 2 = HOLD (no envelope at all; the row says why); Failed with exit 1 = MTFA's envelope is written but a clone's is not or a dashboard export failed, or a step stopped the run. data/logs/sod_<date>.json says which.
   cwd: ../Trend/AIJPMT1A_build
   cmd: ["../Trend/AIJPMT1A_build/.venv/Scripts/python.exe", "../Trend/AIJPMT1A_build/tools/daily_cycle.py"]
   preview_cmd: ["../Trend/AIJPMT1A_build/.venv/Scripts/python.exe", "../Trend/AIJPMT1A_build/tools/daily_cycle.py", "--plan"]
-  expected_minutes: 47  # shown only while the run has no progress file
+  # the work without the wait for the closes: 63-69 min on 23-26 Nov (Trend's daily_cycle_*.summary.json steps_s),
+  # plus about 24 min of v1 steps on the critical path (29 Nov rehearsal: GR/INF/REER's 1,167 s refresh beside about
+  # 10 min of panel steps, then 840 s of v1 legs and v1 panel)
+  expected_minutes: 90  # shown only while the run has no progress file
   progress_file: ../Trend/AIJPMT1A_build/data/logs/sod_progress.json
   timezone: Australia/Sydney
   claim: daily  # one PC per day for the daily tasks: the first to start one claims the day on GitHub

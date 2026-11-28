@@ -26,7 +26,7 @@ from pathlib import Path
 
 import progress
 import reminder
-from elsewhere import Elsewhere
+from elsewhere import Elsewhere, hold_reason, read_record
 from config import AUTO_SWITCH, TaskConfig, claim_day_rule
 from machine_sync import claims as day_claims
 from machine_sync import runlock as sync_lock
@@ -47,6 +47,7 @@ STOP_GRACE_S = 20
 START_FLAGS = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
 AUTO_TICK_S = 60  # how often the tasks with `auto` are looked at
 AUTO_RETRY_S = 300  # an automatic start that could not go ahead (GitHub, not in step) tries again this much later
+HOLD_NO_REASON = "the reason is not in its record; see its log"
 
 
 def _notify(text: str) -> None:
@@ -689,6 +690,27 @@ class TaskRunner:
             return None
         return progress.view(p, now, progress.zone(task.timezone))
 
+    @staticmethod
+    def _hold(task: TaskConfig, run: dict, prog: dict | None) -> str | None:
+        """Why this PC's own Start of Day run held, for the page's "HOLD at HH:MM: <why>" in place of "Failed at step
+        ..." (review, 29 Nov 2026: an exit-2 run showed no verdict; refused v1 legs now hold all three products,
+        Trend DECISIONS 2026-11-29). Its record for the run's decision date (the run's progress file's, else the
+        weekday before the start) says HOLD and was written during the run: exit 2, or exit 1 when the cycle failed
+        after writing it. Exit 2 without such a record is still Trend's HOLD. None for any other run, or a task
+        without `remind.record`."""
+        if run.get("state") != "failed" or not (task.remind and task.remind.record):
+            return None
+        began = _run_start(run)
+        t = (prog or {}).get("decision_date") or reminder.decision_date(
+            began.astimezone(progress.zone(task.timezone)).date()).isoformat()
+        doc = read_record(task, t) or {}
+        written = progress.when(doc.get("finished"))
+        ended = _aware(run["finished"]) if run.get("finished") else datetime.now(UTC)
+        if (written and began - SLACK <= written <= ended + SLACK
+                and str(doc.get("verdict") or "").upper() == "HOLD"):
+            return hold_reason(doc) or HOLD_NO_REASON
+        return HOLD_NO_REASON if run.get("exit_code") == 2 else None
+
     def status(self, now: datetime | None = None) -> dict:
         now = now or datetime.now(UTC)
         out = []
@@ -736,6 +758,7 @@ class TaskRunner:
                         "last_line": lines[-1][-300:] if lines else "",
                         "progress": prog,
                         "warnings": run.get("warnings") or [],  # what its start went ahead despite
+                        "hold": self._hold(task, run, prog),  # a Start of Day that held: why (None otherwise)
                     }
                     if prog and prog["step"]:  # the file is newer than the log's last step line
                         item["run"]["step"] = prog["step"]

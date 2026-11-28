@@ -39,9 +39,9 @@ class ElsewhereCase(unittest.TestCase):
                           claim="daily", claim_day="18:00 America/New_York", timezone="Australia/Sydney",
                           elsewhere_cmd=["prog", "day", "--day", "{day}"])
 
-    def record(self, verdict: str, finished: str = "2026-11-22T23:30:43+00:00") -> None:
+    def record(self, verdict: str, finished: str = "2026-11-22T23:30:43+00:00", **fields) -> None:
         Path(str(self.records).format(t="2026-11-20")).write_text(
-            json.dumps({"verdict": verdict, "finished": finished}), encoding="utf-8")
+            json.dumps({"verdict": verdict, "finished": finished, **fields}), encoding="utf-8")
 
     def progress(self, last: datetime, state: str = "running", t: str = "2026-11-20") -> None:
         self.prog.write_text(json.dumps({
@@ -56,12 +56,29 @@ class ElsewhereCase(unittest.TestCase):
         view = from_record(self.sod(), MONDAY, NOW, "vps")
         self.assertEqual(view, {"holder": "vps", "state": "done", "text": "Done on the vps at 10:30: GO"})
 
-    def test_a_hold_record_is_failed_and_says_what_it_means(self) -> None:
-        self.record("HOLD")
+    def test_a_hold_record_is_failed_and_says_why_and_what_it_means(self) -> None:
+        """Review, 29 Nov 2026: the other PCs said HOLD and never why. The record's `reason` is Trend's `hold`; refused
+        v1 legs hold MTFA, MTFB and MTFC alike (Trend DECISIONS 2026-11-29)."""
+        self.record("HOLD", reason="the v1 legs are refused: GR: stale for ['EUR'].",
+                    v1={"refused": "GR: stale for ['EUR']"})
         view = from_record(self.sod(), MONDAY, NOW, "laptop")
-        self.assertEqual(view["state"], "failed")
-        self.assertTrue(view["text"].startswith("HOLD on the laptop at 10:30"))
-        self.assertIn("yesterday's positions", view["text"])
+        self.assertEqual(view, {"holder": "laptop", "state": "failed", "text":
+                                "HOLD on the laptop at 10:30: the v1 legs are refused: GR: stale for ['EUR']. "
+                                "No trade files today, IBKR keeps yesterday's positions"})
+
+    def test_a_hold_without_a_reason_names_the_refused_v1_panel_or_only_what_it_means(self) -> None:
+        self.record("HOLD", reason=None, v1={"engine": "skipped: no engine copy", "refused": "TOT: stale\nfor ['USD']"})
+        self.assertEqual(from_record(self.sod(), MONDAY, NOW, "vps")["text"],
+                         "HOLD on the vps at 10:30: the v1 legs are refused: TOT: stale for ['USD']. "
+                         "No trade files today, IBKR keeps yesterday's positions")
+        self.record("HOLD")
+        self.assertEqual(from_record(self.sod(), MONDAY, NOW, "vps")["text"],
+                         "HOLD on the vps at 10:30: no trade files today, IBKR keeps yesterday's positions")
+        self.record("HOLD", reason="no close of t for " + ", ".join(f"M{i} (to 2026-11-19)" for i in range(40)))
+        text = from_record(self.sod(), MONDAY, NOW, "vps")["text"]
+        self.assertIn("no close of t for M0 (to 2026-11-19), M1", text)
+        self.assertIn("…. No trade files today", text)  # a long why is cut; the record keeps it whole
+        self.assertLess(len(text), 330)
 
     def test_a_run_in_progress_shows_its_step(self) -> None:
         self.progress(NOW - timedelta(minutes=2))
@@ -176,6 +193,41 @@ class ElsewhereCase(unittest.TestCase):
     def test_no_holder_yet_shows_nothing_elsewhere(self) -> None:
         item = self.runner_on("desktop", None).status(datetime(2026, 11, 23, 9, 0, tzinfo=SYD))["tasks"][0]
         self.assertIsNone(item["elsewhere"])
+
+    # ----- this PC's own run that held (Trend's exit 2: no envelope) -----
+    def own_run(self, code: int, started: datetime, finished: datetime) -> dict:
+        """The page's view of this PC's last Start of Day run, ended with exit `code` (as tasks_state.json keeps it:
+        local times without an offset, and the start in UTC)."""
+        runner = self.runner_on("vps", None)
+        (runner.log_dir / "sod.log").write_text("== 23/23 Run record\n", encoding="utf-8")
+        runner.runs["sod"] = {
+            "state": "done" if code == 0 else "failed", "exit_code": code, "pid": 0, "log": "sod.log",
+            "started": started.astimezone().replace(tzinfo=None).isoformat(timespec="seconds"),
+            "started_utc": started.astimezone(UTC).isoformat(timespec="seconds"),
+            "finished": finished.astimezone().replace(tzinfo=None).isoformat(timespec="seconds"),
+        }
+        return runner.status(finished + timedelta(minutes=5))["tasks"][0]["run"]
+
+    def test_this_pcs_held_run_says_why_from_its_own_record(self) -> None:
+        """Review, 29 Nov 2026: an exit-2 run showed "Failed at step ..." with no verdict. Monday's run decides
+        Friday 20 Nov; the record it wrote says why."""
+        began, ended = datetime(2026, 11, 23, 9, 30, tzinfo=SYD), datetime(2026, 11, 23, 14, 6, tzinfo=SYD)
+        self.record("HOLD", finished=(ended - timedelta(seconds=20)).isoformat(),
+                    reason="the v1 legs are refused: GR: stale for ['EUR']", v1={"refused": "GR: stale for ['EUR']"})
+        run = self.own_run(2, began, ended)
+        self.assertEqual((run["state"], run["hold"]), ("failed", "the v1 legs are refused: GR: stale for ['EUR']"))
+        # a cycle that fails after writing its HOLD record (exit 1) still held: no envelope
+        self.assertEqual(self.own_run(1, began, ended)["hold"], "the v1 legs are refused: GR: stale for ['EUR']")
+
+    def test_a_record_this_run_did_not_write_is_not_its_why(self) -> None:
+        began, ended = datetime(2026, 11, 23, 13, 0, tzinfo=SYD), datetime(2026, 11, 23, 14, 6, tzinfo=SYD)
+        self.record("HOLD", finished=(began - timedelta(hours=2)).isoformat(), reason="an earlier run's HOLD")
+        self.assertEqual(self.own_run(2, began, ended)["hold"], "the reason is not in its record; see its log")
+        self.assertIsNone(self.own_run(1, began, ended)["hold"])  # refused to run (say): a plain failure
+        self.record("FAILED", finished=(ended - timedelta(seconds=20)).isoformat(), reason="Data QA failed")
+        self.assertIsNone(self.own_run(1, began, ended)["hold"])
+        self.record("GO", finished=(ended - timedelta(seconds=20)).isoformat())
+        self.assertIsNone(self.own_run(0, began, ended)["hold"])
 
 
 if __name__ == "__main__":

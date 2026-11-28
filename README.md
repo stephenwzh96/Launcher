@@ -43,8 +43,9 @@ HTML edits, the page and API both read this file.
 ## Start of Day tasks
 
 The **Start of Day** panel at the top lists one-shot jobs to start by hand each morning (nothing runs on a
-schedule). Each row shows Not run yet / Running k/n step / Done today / Failed at step, with Start (Rerun once done
-today), Stop and Log. **Run all** runs every task not yet done today, top to bottom, and stops at the first failure.
+schedule). Each row shows Not run yet / Running k/n step / Done today / Failed at step (or HOLD and why, for a Start
+of Day that held: "Result" below), with Start (Rerun once done today), Stop and Log. **Run all** runs every task not
+yet done today, top to bottom, and stops at the first failure.
 
 **Stop asks first.** Each task runs in its own process group (`CREATE_NEW_PROCESS_GROUP`, no window). Stop sends
 that group `CTRL_BREAK_EVENT` (Python sees `SIGBREAK`), so the task can record why it ended: Trend's Start of Day
@@ -81,6 +82,10 @@ Add a task to [`tasks.yaml`](tasks.yaml); nothing else changes:
   - A warning when the ETA is after the file's `deliver_by_local` (or the run is still going past it), and when
     the machine is on battery.
   A file is taken as this run's only if it started while this run was going, so yesterday's file is never shown.
+  The steps, their names and the ETA are the task's own, so new steps show by themselves (Trend's v1 refresh, v1
+  legs and v1 panel, 29 Nov 2026). Trend's ETA and "Start by" count each step at its time in the newest completed
+  run, and a step it has not seen at 1 min: on the first day with the v1 steps the ETA is about 20 min early and
+  "Start by" about 20 min late.
 - **Reminder** (optional, `remind`): on a weekday in the task's `timezone`, from the first `at` time, a banner at the
   top of the page says "<label> for <t> not started; latest start HH:MM" while all of these hold: no `record` file
   for today's decision date t (`{t}` is t as YYYY-MM-DD: the weekday before today, Monday's is Friday), the launcher
@@ -88,7 +93,8 @@ Add a task to [`tasks.yaml`](tasks.yaml); nothing else changes:
   preview line when it says "start by HH:MM", and is left out otherwise. The banner has a Start button; Dismiss hides
   it until the next `at` time, when it comes back in red. The tab title changes too. It is only a reminder while the
   page is open (no Windows notification, no scheduled task): MTFA Start of Day reminds at 11:00 and 12:30 Sydney
-  and is still started by hand (Trend DECISIONS 2026-10-27).
+  and is started by hand (Trend DECISIONS 2026-10-27), except on the PC its `auto` names (the VPS, once switched
+  on), where the launcher starts it at 09:30.
 - **The IBKR cycle's reminder** (team review, 20 Nov 2026, trade operations 4: the day side told nobody when a press
   was forgotten). The cycle has two presses and an approval between them, and leaves no record file until its night
   is over, so its `remind` names IBKR's heartbeat file instead of a `record`:
@@ -111,7 +117,11 @@ Add a task to [`tasks.yaml`](tasks.yaml); nothing else changes:
   day (`claim_day`), so the banner names the cycle a press would run. A missing heartbeat file reads as "first press
   not done". Like Start of Day's, it is a banner while the page is open; the phone hears from the cycle itself
   (waiting, halted, the morning summary).
-- **Result**: exit code 0 is Done, anything else Failed.
+- **Result**: exit code 0 is Done, anything else Failed. Except a HOLD: a run of a task with `remind.record` whose
+  record for its decision date says HOLD and was written during the run (Trend's exit 2; or exit 1 when it failed
+  after writing it) shows "HOLD at HH:MM: <why>. No trade files today, IBKR keeps yesterday's positions", the why from
+  the record's `reason` (else `v1.refused`: a refused v1 panel holds MTFA, MTFB and MTFC, Trend DECISIONS
+  2026-11-29). Exit 2 with no such record still says HOLD. The other PCs show the same why (`elsewhere.py`).
 - **Order**: put a task after the ones it needs; Run all never starts a task after a failure.
 - Each run writes `logs/tasks/<id>_<time>.log`; the last run of every task is kept in `logs/tasks_state.json`, so
   "done today" survives a launcher restart. A task left running when the launcher restarted is followed by its pid
