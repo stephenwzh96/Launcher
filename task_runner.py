@@ -31,7 +31,7 @@ from pathlib import Path
 import machine_warning
 import progress
 import reminder
-from elsewhere import Elsewhere, hold_reason, read_record
+from elsewhere import Elsewhere, hold_reason, read_record, v1_refused
 from config import AUTO_SWITCH, TaskConfig, claim_day_rule
 from machine_sync import claims as day_claims
 from machine_sync import runlock as sync_lock
@@ -736,15 +736,16 @@ class TaskRunner:
         return progress.view(p, now, progress.zone(task.timezone))
 
     @staticmethod
-    def _hold(task: TaskConfig, run: dict, prog: dict | None) -> str | None:
-        """Why this PC's own Start of Day run held, for the page's "HOLD at HH:MM: <why>" in place of "Failed at step
-        ..." (review, 29 Nov 2026: an exit-2 run showed no verdict; refused v1 legs now hold all three products,
-        Trend DECISIONS 2026-11-29). Its record for the run's decision date (the run's progress file's, else the
-        weekday before the start) says HOLD and was written during the run: exit 2, or exit 1 when the cycle failed
-        after writing it. Exit 2 without such a record is still Trend's HOLD. None for any other run, or a task
-        without `remind.record`."""
+    def _hold(task: TaskConfig, run: dict, prog: dict | None) -> tuple[str | None, str | None]:
+        """Whether this PC's own Start of Day run held, for the page's "HOLD at HH:MM: <why>" in place of "Failed at
+        step ..." (review, 29 Nov 2026: an exit-2 run showed no verdict): (why, the refused v1 legs' why). Its record
+        for the run's decision date (the run's progress file's, else the weekday before the start) says HOLD and was
+        written during the run: exit 2, or exit 1 when the cycle failed after writing it. Exit 2 without such a record
+        is still Trend's HOLD. The second item is the record's `v1.refused`: refused legs hold all three products
+        (Trend DECISIONS 2026-11-29) and need a rebuild, so the page shows that HOLD critical, not amber (design
+        spec, 29 Nov 2026). (None, None) for any other run, or a task without `remind.record`."""
         if run.get("state") != "failed" or not (task.remind and task.remind.record):
-            return None
+            return None, None
         began = _run_start(run)
         t = (prog or {}).get("decision_date") or reminder.decision_date(
             began.astimezone(progress.zone(task.timezone)).date()).isoformat()
@@ -753,8 +754,8 @@ class TaskRunner:
         ended = _aware(run["finished"]) if run.get("finished") else datetime.now(UTC)
         if (written and began - SLACK <= written <= ended + SLACK
                 and str(doc.get("verdict") or "").upper() == "HOLD"):
-            return hold_reason(doc) or HOLD_NO_REASON
-        return HOLD_NO_REASON if run.get("exit_code") == 2 else None
+            return hold_reason(doc) or HOLD_NO_REASON, v1_refused(doc)
+        return (HOLD_NO_REASON if run.get("exit_code") == 2 else None), None
 
     def status(self, now: datetime | None = None) -> dict:
         now = now or datetime.now(UTC)
@@ -793,6 +794,7 @@ class TaskRunner:
                     steps = PROGRESS.findall(text)
                     lines = [ln for ln in text.splitlines() if ln.strip()]
                     prog = self._progress(task, run, now)
+                    hold, refused = self._hold(task, run, prog)
                     item["run"] = {
                         **{k: run[k] for k in ("state", "started", "finished", "exit_code")},
                         "stopping": bool(run.get("stopping")) and run["state"] == "running",
@@ -803,7 +805,8 @@ class TaskRunner:
                         "last_line": lines[-1][-300:] if lines else "",
                         "progress": prog,
                         "warnings": run.get("warnings") or [],  # what its start went ahead despite
-                        "hold": self._hold(task, run, prog),  # a Start of Day that held: why (None otherwise)
+                        "hold": hold,  # a Start of Day that held: why (None otherwise)
+                        "v1_refused": refused,  # ... because its v1 legs were refused: theirs (critical on the page)
                     }
                     if prog and prog["step"]:  # the file is newer than the log's last step line
                         item["run"]["step"] = prog["step"]

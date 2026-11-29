@@ -6,16 +6,53 @@
 <meta name="color-scheme" content="light dark">
 <title>Launcher</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='5' fill='none' stroke='%230b0b0b' stroke-width='3'/%3E%3C/svg%3E">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Condensed:wght@400;500;600&display=swap">
 <style>
   /* The desk family's tokens (Trend's dashboard/DESIGN.md, IBKR's dashboard/DESIGN.md): greyscale chrome, hue only
      for status, IBM Plex Sans Condensed with tabular figures. The page is one pane on the plane with a 3px ink rule
      on top, like Trend's opening checks. The day's run is a timetable on a rail: hollow = to do, filled = done today
-     (the good colour), a pulsing ring while running, a critical ring when stalled, filled critical = failed. Status
-     colour marks; it never carries text (the warning yellow is unreadable as text), so a warning line is ink with a
-     marked icon. Without the web font it falls back to Arial Narrow. */
+     (the good colour), a pulsing neutral ring while running, an amber ring and the word HOLD for a HOLD (the shared
+     design spec, 29 Nov 2026: it clears by itself or on a rerun), a critical ring when stalled, filled critical =
+     failed, or refused v1 legs (they need a rebuild). Status colour marks; it never carries text (the warning yellow
+     is unreadable as text), so a warning line is ink with a marked icon.
+     The font is bundled (static/fonts: Fontsource 5.3.0's latin and latin-ext files, as Trend's and IBKR's dashboards
+     use; SIL Open Font License 1.1, its LICENSE beside them), so the page needs no network; without it the page falls
+     back to Arial Narrow. */
+  @font-face {
+    font-family: "IBM Plex Sans Condensed"; font-style: normal; font-weight: 400; font-display: swap;
+    src: url(fonts/ibm-plex-sans-condensed/ibm-plex-sans-condensed-latin-ext-400-normal.woff2) format("woff2");
+    unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329,
+      U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+  }
+  @font-face {
+    font-family: "IBM Plex Sans Condensed"; font-style: normal; font-weight: 400; font-display: swap;
+    src: url(fonts/ibm-plex-sans-condensed/ibm-plex-sans-condensed-latin-400-normal.woff2) format("woff2");
+    unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+      U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+  }
+  @font-face {
+    font-family: "IBM Plex Sans Condensed"; font-style: normal; font-weight: 500; font-display: swap;
+    src: url(fonts/ibm-plex-sans-condensed/ibm-plex-sans-condensed-latin-ext-500-normal.woff2) format("woff2");
+    unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329,
+      U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+  }
+  @font-face {
+    font-family: "IBM Plex Sans Condensed"; font-style: normal; font-weight: 500; font-display: swap;
+    src: url(fonts/ibm-plex-sans-condensed/ibm-plex-sans-condensed-latin-500-normal.woff2) format("woff2");
+    unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+      U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+  }
+  @font-face {
+    font-family: "IBM Plex Sans Condensed"; font-style: normal; font-weight: 600; font-display: swap;
+    src: url(fonts/ibm-plex-sans-condensed/ibm-plex-sans-condensed-latin-ext-600-normal.woff2) format("woff2");
+    unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329,
+      U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+  }
+  @font-face {
+    font-family: "IBM Plex Sans Condensed"; font-style: normal; font-weight: 600; font-display: swap;
+    src: url(fonts/ibm-plex-sans-condensed/ibm-plex-sans-condensed-latin-600-normal.woff2) format("woff2");
+    unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+      U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+  }
   :root {
     --pane: #fcfcfb;
     --plane: #dcdbd5;
@@ -27,7 +64,7 @@
     --hover: rgba(11, 11, 11, .05);
     --good: #0ca30c;
     --warning: #fab219;
-    --warning-halo: rgba(250, 178, 25, .4);
+    --neutral-halo: rgba(82, 81, 78, .3);
     --critical: #d03b3b;
     --critical-halo: rgba(208, 59, 59, .35);
     --focus: #2a78d6;
@@ -47,6 +84,7 @@
       --rule: #2c2c2a;
       --rule-strong: #383835;
       --hover: rgba(255, 255, 255, .05);
+      --neutral-halo: rgba(195, 194, 183, .3);
       --focus: #3987e5;
       color-scheme: dark;
     }
@@ -60,6 +98,21 @@
   :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 2px; }
 
   .page { max-width: 56rem; margin: 24px auto 32px; padding: 0 16px 16px; background: var(--pane); border-top: 3px solid var(--ink); }
+  /* From 1280 px wide (design review, 29 Nov 2026: the 56rem column left 544 px of plane at 1440): 72rem in two
+     columns split by a rule, the day's run and its timetable on the left, the dashboards on the right. One column
+     below that, and on phones. */
+  @media (min-width: 1280px) {
+    .page {
+      max-width: 72rem; display: grid; grid-template-columns: minmax(0, 1fr) 22rem;
+      grid-template-areas: "top top" "remind remind" "run dash";
+    }
+    .top { grid-area: top; }
+    .remind { grid-area: remind; }
+    .run { grid-area: run; padding-right: 16px; }
+    .dash { grid-area: dash; padding-left: 16px; border-left: 1px solid var(--rule); }
+    .page > section + section { margin-top: 0; }
+    .page > section + section .section-head { border-top: 0; }
+  }
   .top {
     display: flex; align-items: center; justify-content: space-between; gap: 1rem;
     min-height: 36px; margin: 0 -16px; padding: 0 16px; border-bottom: 1px solid var(--rule);
@@ -86,10 +139,12 @@
   }
   section + section .section-head { border-top: 1px solid var(--rule); }
   .section-head .btn { margin-left: auto; }
-  /* whose day it is (tasks.yaml claim and auto): one quiet line under the section head */
+  /* whose day it is (tasks.yaml claim and auto): one quiet line under the section head; under it, once, what the
+     runs shown started despite (it was on every row: review, 29 Nov 2026) */
   .day-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin: 8px 0 0;
               font: 400 12px/1.4 var(--cond); color: var(--muted); }
   .day-line[hidden] { display: none; }
+  .day-notes { margin-top: 4px; }
   h2 { font: 600 12px/1.2 var(--cond); }
 
   /* Buttons: one filled (ink) action per step; outlined for the rest; Stop, Log and Details as text. */
@@ -113,7 +168,7 @@
   .btn.inline:hover { color: var(--ink); text-decoration-color: currentColor; }
 
   /* Today's run: the time column, the rail, the step, its actions; the log spans the step and actions columns. */
-  .steps { list-style: none; margin: 0; padding: 0; }
+  .steps { list-style: none; margin: 10px 0 0; padding: 0; }
   .step {
     --mark-top: 4px;
     --gap: 14px;
@@ -140,12 +195,17 @@
   }
   .step[data-state="done"] .rail::before { background: var(--good); border-color: var(--good); }
   .step[data-state="done"] .rail::after { background: var(--rule-strong); }
-  .step[data-state="queued"] .rail::before { border-color: var(--warning); }
+  /* queued and running are neutral (design spec, 29 Nov 2026): amber is a HOLD's, and a warning's */
+  .step[data-state="queued"] .rail::before { border-color: var(--muted); }
   .step[data-state="running"] .rail::before {
-    border-color: var(--warning); background: radial-gradient(circle, var(--warning) 0 2px, var(--pane) 2.5px);
+    border-color: var(--ink-2); background: radial-gradient(circle, var(--ink-2) 0 2px, var(--pane) 2.5px);
     animation: pulse 1.8s ease-out infinite;
   }
-  .step:is([data-state="failed"], [data-state="stopped"], [data-state="unknown"], [data-state="abandoned"]) .rail::before {
+  /* HOLD: no trade files today, IBKR keeps yesterday's positions; it clears by itself or on a rerun. A ring, never
+     the filled red of a failure */
+  .step[data-state="hold"] .rail::before { border: 3px solid var(--warning); }
+  /* failed, or a HOLD because the v1 legs were refused: all three products hold until the legs are rebuilt */
+  .step:is([data-state="failed"], [data-state="refused"], [data-state="stopped"], [data-state="unknown"], [data-state="abandoned"]) .rail::before {
     background: var(--critical); border-color: var(--critical);
   }
   .step[data-state="stalled"] .rail::before {  /* still running, but silent too long */
@@ -153,9 +213,10 @@
     animation: pulse-critical 1.8s ease-out infinite;
   }
   @keyframes pulse {
-    from { box-shadow: 0 0 0 0 var(--warning-halo); }
+    from { box-shadow: 0 0 0 0 var(--neutral-halo); }
     to { box-shadow: 0 0 0 8px transparent; }
   }
+  @keyframes spin { to { transform: rotate(360deg); } }
   @keyframes pulse-critical {
     from { box-shadow: 0 0 0 0 var(--critical-halo); }
     to { box-shadow: 0 0 0 8px transparent; }
@@ -164,9 +225,13 @@
   .body { grid-area: body; min-width: 0; }
   .name { font: 600 14px/20px var(--cond); }
   .state { font: 500 12px/1.35 var(--cond); color: var(--ink-2); font-variant-numeric: tabular-nums; }
-  .step:is([data-state="failed"], [data-state="stopped"], [data-state="unknown"], [data-state="stalled"], [data-state="abandoned"]) .state {
+  .step:is([data-state="failed"], [data-state="refused"], [data-state="hold"], [data-state="stopped"], [data-state="unknown"], [data-state="stalled"], [data-state="abandoned"]) .state {
     color: var(--ink);
   }
+  /* the verdict's words, the same in the three apps: HOLD in an amber outline, "v1 legs refused" filled critical */
+  .verdict { display: inline-block; padding: 0 4px; border-radius: 3px; font-weight: 600; line-height: 15px; }
+  .verdict.hold { box-shadow: inset 0 0 0 1.5px var(--warning); }
+  .verdict.refused { background: var(--critical); color: #fff; }
   /* warnings: ink text behind a status icon (the warning yellow marks, it never carries text) */
   .warn, .preview {
     margin-top: 3px; padding-left: 18px; color: var(--ink-2);
@@ -174,6 +239,12 @@
   }
   .warn.late, .preview.fail { color: var(--ink); background-image: var(--icon-fail); }
   .preview:not(.fail):empty { display: none; }
+  /* while today's plan is being checked: a neutral spinner, not a warning */
+  .preview.loading { position: relative; color: var(--muted); background: none; }
+  .preview.loading::before {
+    content: ""; position: absolute; left: 1px; top: 3px; width: 11px; height: 11px; border-radius: 50%;
+    border: 1.5px solid var(--rule-strong); border-top-color: var(--ink-2); animation: spin .9s linear infinite;
+  }
   .summary, .desc, .preview, .warn { max-width: 80ch; }
   .summary, .desc { margin-top: 3px; }
   .summary { color: var(--ink-2); }
@@ -207,7 +278,7 @@
   .app { display: flex; align-items: center; gap: 8px; min-height: 30px; padding: 2px 0; border-bottom: 1px solid var(--rule); }
   .dot { flex: none; width: 9px; height: 9px; border-radius: 50%; border: 2px solid var(--rule-strong); }
   .app[data-state="up"] .dot { background: var(--good); border-color: var(--good); }
-  .app[data-state="partial"] .dot { border-color: var(--warning); }
+  .app[data-state="partial"] .dot { border-color: var(--ink-2); }  /* starting: neutral, as a running step */
   .app-label { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; }
   .app-name { font-weight: 500; }
   .app-state { font: 400 11px/1.3 var(--cond); color: var(--muted); }
@@ -241,7 +312,7 @@
     .app .btn { height: auto; }
   }
   @media (prefers-reduced-motion: reduce) {
-    .step:is([data-state="running"], [data-state="stalled"]) .rail::before { animation: none; }
+    .step:is([data-state="running"], [data-state="stalled"]) .rail::before, .preview.loading::before { animation: none; }
     .bar > span { transition: none; }
   }
 </style>
@@ -261,7 +332,7 @@
     </div>
   </div>
 
-  <section aria-labelledby="run-heading">
+  <section class="run" aria-labelledby="run-heading">
     <div class="section-head">
       <h2 id="run-heading">Today's run</h2>
       <span class="count" id="run-count"></span>
@@ -272,10 +343,11 @@
       <button type="button" class="btn link" id="run-here">Run today here</button>
       <button type="button" class="btn link" id="reserve">Reserve a day…</button>
     </p>
+    <p class="warn day-notes" id="day-notes" hidden></p>
     <ol class="steps" id="tasks"></ol>
   </section>
 
-  <section aria-labelledby="dash-heading">
+  <section class="dash" aria-labelledby="dash-heading">
     <div class="section-head">
       <h2 id="dash-heading">Dashboards</h2>
       <span class="count" id="dash-count"></span>
@@ -292,7 +364,6 @@
       <h3 class="name"></h3>
       <p class="state"></p>
       <p class="warn" hidden></p>
-      <p class="warn started-with" hidden></p>
       <p class="summary"><span class="summary-text"></span> <button type="button" class="btn inline details" aria-expanded="false">Details</button></p>
       <p class="desc" hidden></p>
       <p class="preview" hidden></p>
@@ -330,14 +401,23 @@ const clone = id => document.getElementById(id).content.firstElementChild.cloneN
 
 const hhmm = iso => (iso ? iso.slice(11, 16) : "");
 const minutes = (a, b) => Math.max(0, Math.round((new Date(b) - new Date(a)) / 60000));
-const isToday = iso => iso && iso.slice(0, 10) === new Date().toLocaleDateString("en-CA");
+const todayIso = () => new Date().toLocaleDateString("en-CA");
+const isToday = iso => iso && iso.slice(0, 10) === todayIso();
+
+// Dates as the three apps write them (design spec, 29 Nov 2026): "Sun 29 Nov 2026, 15:28" in the header, "Fri 27 Nov"
+// for a day in a sentence, "27 Nov 09:30" for a time on another day (only "09:30" today); ISO only for identifiers.
+// The times are this PC's local ones (tasks_state.json).
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const dayMonth = iso => `${Number(iso.slice(8, 10))} ${MONTHS[Number(iso.slice(5, 7)) - 1]}`;
+const weekday = iso => WEEKDAYS[new Date(Number(iso.slice(0, 4)), Number(iso.slice(5, 7)) - 1, Number(iso.slice(8, 10))).getDay()];
+const dayText = iso => `${weekday(iso)} ${dayMonth(iso)}`;
+const stamp = iso => (isToday(iso) ? hhmm(iso) : `${dayMonth(iso)} ${hhmm(iso)}`);
 
 function tick() {
   const d = new Date();
-  const weekday = d.toLocaleDateString("en-AU", { weekday: "long" });
-  const month = d.toLocaleDateString("en-AU", { month: "long" });
   const time = d.toLocaleTimeString("en-AU", { hour: "2-digit", minute: "2-digit", hour12: false });
-  $("#now").textContent = `${weekday} ${d.getDate()} ${month}, ${time}`;
+  $("#now").textContent = `${WEEKDAYS[d.getDay()]} ${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}, ${time}`;
 }
 
 async function init() {
@@ -392,6 +472,8 @@ function stepState(t) {
   if (!r) return "todo";
   if (p && p.abandoned && r.state !== "stopped") return "abandoned";  // a run Stop ended says so instead
   if (r.state === "running" && p && p.stalled) return "stalled";
+  // a Start of Day that held (task_runner._hold): amber, never a failure's red; refused v1 legs critical
+  if (r.state === "failed" && r.hold) return r.v1_refused ? "refused" : "hold";
   if (r.state === "done") return t.done_today ? "done" : "todo";
   return r.state;  // running, failed, stopped, unknown
 }
@@ -401,7 +483,7 @@ function stateText(t) {
   if (t.queued) return "Queued";
   if (away(t)) return away(t).text;
   if (!r) return "Not run yet";
-  const at = isToday(r.started) ? hhmm(r.started) : `${r.started.slice(0, 10)} ${hhmm(r.started)}`;
+  const at = stamp(r.started);
   const step = r.step ? `step ${r.step.k} of ${r.step.n}: ${r.step.title}` : "";
   const p = r.progress;
   const ran = minutes(r.started, new Date());
@@ -427,13 +509,20 @@ function stateText(t) {
     return `Done at ${hhmm(r.finished || r.started)}${took}`;
   }
   const where = step ? `at ${step}` : "at the start";
-  // a Start of Day that held is a verdict, not a failed step: why, from its record (task_runner._hold; 29 Nov 2026)
+  // a Start of Day that held is a verdict, not a failed step: why, from its record (task_runner._hold; 29 Nov 2026).
+  // Refused v1 legs hold all three products until they are rebuilt: said first, with any other why after them.
   if (r.state === "failed" && r.hold) {
     const end = r.finished || r.started;
-    const ended = isToday(end) ? hhmm(end) : `${end.slice(0, 10)} ${hhmm(end)}`;
-    const today = isToday(end) ? ". No trade files today, IBKR keeps yesterday's positions" : "";
     const exit = r.exit_code === 2 ? "" : `. The run then ended with exit ${r.exit_code}: see its log`;
-    return `HOLD at ${ended}: ${r.hold}${today}${exit}`;
+    if (r.v1_refused) {
+      const also = r.hold.startsWith("the v1 legs are refused") ? "" : `; also ${r.hold}`;
+      const means = isToday(end)
+        ? ". All three products hold, IBKR keeps yesterday's positions; the legs must be rebuilt and Start of Day rerun"
+        : ". All three products held";
+      return `v1 legs refused at ${stamp(end)}: ${r.v1_refused}${also}${means}${exit}`;
+    }
+    const today = isToday(end) ? ". No trade files today, IBKR keeps yesterday's positions" : "";
+    return `HOLD at ${stamp(end)}: ${r.hold}${today}${exit}`;
   }
   if (r.state === "failed") return `Failed ${where}, ${at}`;
   if (r.state === "stopped") {
@@ -495,25 +584,20 @@ function renderTask(t) {
   el.dataset.state = state;
   $(".when", el).textContent = t.when;
   $(".name", el).textContent = t.label;
-  $(".state", el).textContent = stateText(t);
+  showState($(".state", el), state, stateText(t));
   const warn = warnText(t);
-  const runWarn = $(".warn:not(.started-with)", el);
+  const runWarn = $(".warn", el);
   runWarn.textContent = warn;
   runWarn.hidden = !warn;
   runWarn.classList.toggle("late", Boolean(t.run && t.run.progress && t.run.progress.late));
-  const notes = (!away(t) && t.run && t.run.warnings) || [];  // what this run's start went ahead despite
-  // one line each: a note that lists files keeps its head ("the laptop's newer data is not here yet (111 files)");
-  // the whole text is on hover and in the log
-  const brief = n => (n.length > 140 && n.includes(": ") ? n.slice(0, n.indexOf(": ")) : n);
-  $(".started-with", el).textContent = notes.length ? `Started with: ${notes.map(brief).join("; ")}` : "";
-  $(".started-with", el).title = notes.length ? `Started with: ${notes.join("; ")}` : "";
-  $(".started-with", el).hidden = !notes.length;
   $(".summary-text", el).textContent = t.summary || t.description;
   $(".details", el).hidden = !(t.summary && t.description);  // no summary: the description is already shown
   $(".desc", el).textContent = t.description;
+  // a HOLD is a verdict, not a run cut short: no progress bar, and its why is on the state line, not the log's tail
   $(".bar", el).hidden = !["running", "failed", "stopped", "stalled", "abandoned"].includes(state);
   $(".bar > span", el).style.width = `${barWidth(t)}%`;
-  const last = !away(t) && t.run && t.run.state !== "done" ? t.run.last_line || "" : "";
+  const verdict = ["hold", "refused"].includes(state);
+  const last = !away(t) && !verdict && t.run && t.run.state !== "done" ? t.run.last_line || "" : "";
   $(".last-line", el).textContent = last;
   $(".last-line", el).hidden = !last;
   const start = $(".start", el);
@@ -524,12 +608,55 @@ function renderTask(t) {
   $(".log-toggle", el).hidden = !t.run;
 }
 
+// The state line; a HOLD's or refused legs' first words in the verdict's own look (the same in the three apps).
+const VERDICT = { hold: "HOLD", refused: "v1 legs refused" };
+
+function showState(box, state, text) {
+  const lead = VERDICT[state];
+  if (!lead || !text.startsWith(lead)) {
+    box.textContent = text;
+    return;
+  }
+  const word = document.createElement("span");
+  word.className = `verdict ${state}`;
+  word.textContent = lead;
+  box.replaceChildren(word, text.slice(lead.length));
+}
+
+// What the runs shown started despite (TaskRunner warnings: edited tracked files, the other PC's newer data not here
+// yet, a claim not checked on GitHub, not the task's PC), said once under the day line instead of on every row
+// (review, 29 Nov 2026). A note only some tasks' runs started with names them.
+function renderNotes(tasks) {
+  const notes = new Map();  // note -> the labels of the runs that started with it
+  for (const t of tasks) {
+    if (away(t) || !t.run) continue;
+    for (const n of t.run.warnings || []) notes.set(n, [...(notes.get(n) || []), t.label]);
+  }
+  // one line: a note that lists files keeps its head ("the laptop's newer data is not here yet (111 files)"); the
+  // whole text is on hover and in the log
+  const brief = n => (n.length > 140 && n.includes(": ") ? n.slice(0, n.indexOf(": ")) : n);
+  const whose = labels => (labels.length < tasks.length ? ` (${labels.join(", ")})` : "");
+  const own = [];  // a note that is its own sentence ("Started on the desktop after the warning: ...")
+  const rest = [];
+  const full = [];
+  for (const [n, labels] of notes) {
+    (n.startsWith("Started ") ? own : rest).push(brief(n) + whose(labels));
+    full.push(n + whose(labels));
+  }
+  const text = [...own.map(s => `${s}.`), rest.length ? `Started with: ${rest.join("; ")}` : ""].filter(Boolean).join(" ");
+  const box = $("#day-notes");
+  if (box.textContent !== text) box.textContent = text;
+  box.title = full.join("\n");
+  box.hidden = !text;
+}
+
 // A task's preview_cmd says what today's run will do (e.g. which downloads); checked when the page opens and
 // again after a run ends, since the answer can change once the run has fetched what was due.
 async function loadPreview(id, fresh = false) {
   const box = $(`#task-${id} .preview`);
   box.hidden = false;
   box.classList.remove("fail");
+  box.classList.add("loading");  // a neutral spinner while it is checked, not a warning
   box.textContent = "Checking today's plan…";
   try {
     const p = await (await fetch(`/api/tasks/${id}/preview${fresh ? "?fresh=true" : ""}`)).json();
@@ -540,6 +667,7 @@ async function loadPreview(id, fresh = false) {
     box.textContent = "Could not check today's plan.";
     box.classList.add("fail");
   }
+  box.classList.remove("loading");
 }
 
 async function refreshTasks() {
@@ -557,6 +685,7 @@ async function refreshTasks() {
   tasks.forEach(renderTask);
   renderReminder(data.reminders);
   renderDay(data.day, tasks);
+  renderNotes(tasks);
   showRunAllRefusal(data.run_all_refusal);
   for (const t of tasks) {  // a run just ended: what is due has changed
     const state = t.run ? t.run.state : "none";
@@ -581,13 +710,15 @@ function renderDay(day, tasks) {
   line.hidden = !day;
   if (!day) return;
   const auto = tasks.map(t => t.auto).find(a => a);
+  // the header has the date; the day's own only when it is not this browser's today (another time zone)
+  const today = day.day === todayIso() ? "Today" : `Today (${dayText(day.day)})`;
   let text;
-  if (day.holder && day.holder === day.here) text = `Today (${day.day}) runs on this PC, the ${day.here}.`;
-  else if (day.holder) text = `Today (${day.day}) runs on the ${day.holder}.`;
+  if (day.holder && day.holder === day.here) text = `${today} runs on this PC, the ${day.here}.`;
+  else if (day.holder) text = `${today} runs on the ${day.holder}.`;
   else if (auto) {
     const waiting = auto.pc === day.here && !auto.armed ? " once switched on (MachineSync\\auto_start.on)" : "";
-    text = `Today (${day.day}) is not claimed yet: the ${auto.pc} starts it by itself from ${auto.at}${waiting}.`;
-  } else text = `Today (${day.day}) is not claimed yet.`;
+    text = `${today} is not claimed yet: the ${auto.pc} starts it by itself from ${auto.at}${waiting}.`;
+  } else text = `${today} is not claimed yet.`;
   if ($("#day-text").textContent !== text) $("#day-text").textContent = text;
   $("#run-here").hidden = Boolean(day.holder);
 }
@@ -600,10 +731,11 @@ async function reserveDay(day, offMachine = false) {
   const data = await (await fetch(`/api/day/reserve${qs ? "?" + qs : ""}`, { method: "POST" })).json();
   // not the PC Start of Day belongs on (tasks.yaml warn_unless_machine: the VPS builds the v1 legs): ask first
   if (!data.ok && data.offer === "off_machine" && !offMachine) {
-    if (confirm(`${data.errors.join("\n")}\n\nReserve ${data.day} for this PC anyway?`)) return reserveDay(day, true);
+    const which = data.day ? dayText(data.day) : "the day";
+    if (confirm(`${data.errors.join("\n")}\n\nReserve ${which} for this PC anyway?`)) return reserveDay(day, true);
     return refreshTasks();
   }
-  alert(data.ok ? `${data.day} is this PC's: no other PC starts that day's run by itself.` : data.errors.join("\n"));
+  alert(data.ok ? `${dayText(data.day)} is this PC's: no other PC starts that day's run by itself.` : data.errors.join("\n"));
   refreshTasks();
 }
 
@@ -627,7 +759,7 @@ function renderReminder(list) {
   box.classList.toggle("again", reminder.again);
   if ($("#remind-text").textContent !== reminder.text) $("#remind-text").textContent = reminder.text;
   // the IBKR cycle's reminder says itself what is due (its first press, or the approval: no Start before that)
-  const note = reminder.note || `Reminder of ${reminder.slot}: no record for ${reminder.t} yet, and no run going.`;
+  const note = reminder.note || `Reminder of ${reminder.slot}: no record for ${dayText(reminder.t)} yet, and no run going.`;
   if ($("#remind-note").textContent !== note) $("#remind-note").textContent = note;
   $("#remind-start").hidden = reminder.start === false;
   $("#remind-start").textContent = t ? `Start ${t.label}` : "Start now";

@@ -31,6 +31,9 @@ CMD_TTL_S = 60
 CMD_TIMEOUT_S = 45
 NO_WINDOW = 0x08000000  # Windows: no console flashes up for the background command
 REASON_MAX = 240  # a HOLD's why on the page; the record keeps it whole
+V1_REFUSED = "the v1 legs are refused"  # Trend's HOLD reason for refused legs (daily_cycle.verdict)
+REFUSED_MEANS = ("All three products hold, IBKR keeps yesterday's positions; the legs must be rebuilt and Start of "
+                 "Day rerun")
 
 
 def _hhmm(at: datetime | None, task: TaskConfig) -> str:
@@ -55,26 +58,49 @@ def hold_reason(doc: dict) -> str | None:
     `v1.refused` (Trend DECISIONS 2026-11-29: refused v1 legs hold MTFA, MTFB and MTFC alike); None when it gives
     neither. Before, the page said HOLD and never why (review, 29 Nov 2026)."""
     v1 = doc.get("v1") if isinstance(doc.get("v1"), dict) else {}
-    why = doc.get("reason") or doc.get("hold") or (f"the v1 legs are refused: {v1['refused']}" if v1.get("refused")
-                                                    else None)
+    why = doc.get("reason") or doc.get("hold") or (f"{V1_REFUSED}: {v1['refused']}" if v1.get("refused") else None)
     if not why:
         return None
-    why = " ".join(str(why).split()).rstrip(". ")
-    return why if len(why) <= REASON_MAX else why[:REASON_MAX - 1].rstrip() + "…"
+    return _one_line(why)
+
+
+def v1_refused(doc: dict) -> str | None:
+    """The refused v1 panel's why (`v1.refused`) in one line, or None when the record does not say the legs were
+    refused. Refused legs hold MTFA, MTFB and MTFC alike and do not clear by themselves: the legs must be rebuilt and
+    Start of Day rerun, so the page shows them critical, not as a HOLD (design spec, 29 Nov 2026)."""
+    v1 = doc.get("v1") if isinstance(doc.get("v1"), dict) else {}
+    return _one_line(v1["refused"]) if v1.get("refused") else None
+
+
+def also_held(why: str | None) -> str | None:
+    """A HOLD's own why beside refused v1 legs, when it is another one (Trend checks the closes and the IBKR
+    cross-check first): None when it is the refusal itself."""
+    return why if why and not why.startswith(V1_REFUSED) else None
+
+
+def _one_line(text) -> str:
+    text = " ".join(str(text).split()).rstrip(". ")
+    return text if len(text) <= REASON_MAX else text[:REASON_MAX - 1].rstrip() + "…"
 
 
 def from_record(task: TaskConfig, today: date, now: datetime, holder: str) -> dict:
-    """Start of Day on `holder` for today's decision date: done (GO), failed (HOLD, with its why), running or not
-    started."""
+    """Start of Day on `holder` for today's decision date: done (GO); hold (HOLD, with its why: amber on the page,
+    never the red of a failure); refused (a HOLD because the v1 legs were refused: critical, they need a rebuild);
+    failed (FAILED, or no verdict); running or not started."""
     t = reminder.decision_date(today).isoformat()
     doc = read_record(task, t)
     if doc is not None:
         verdict = str(doc.get("verdict") or "").upper()
         at = _hhmm(progress.when(doc.get("finished")), task)
         when = f" at {at}" if at else ""
+        if verdict == "HOLD" and (refused := v1_refused(doc)):
+            also = also_held(hold_reason(doc))
+            return {"holder": holder, "state": "refused",
+                    "text": f"v1 legs refused on the {holder}{when}: {refused}" + (f"; also {also}" if also else "")
+                            + f". {REFUSED_MEANS}"}
         if verdict == "HOLD":
             why = hold_reason(doc)
-            return {"holder": holder, "state": "failed",
+            return {"holder": holder, "state": "hold",
                     "text": f"HOLD on the {holder}{when}: " + (f"{why}. No trade files today" if why else
                                                                 "no trade files today")
                             + ", IBKR keeps yesterday's positions"}

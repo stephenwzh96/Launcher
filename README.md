@@ -121,7 +121,14 @@ Add a task to [`tasks.yaml`](tasks.yaml); nothing else changes:
   record for its decision date says HOLD and was written during the run (Trend's exit 2; or exit 1 when it failed
   after writing it) shows "HOLD at HH:MM: <why>. No trade files today, IBKR keeps yesterday's positions", the why from
   the record's `reason` (else `v1.refused`: a refused v1 panel holds MTFA, MTFB and MTFC, Trend DECISIONS
-  2026-11-29). Exit 2 with no such record still says HOLD. The other PCs show the same why (`elsewhere.py`).
+  2026-11-29). Exit 2 with no such record still says HOLD. The other PCs show the same why (`elsewhere.py`). The
+  look follows the three apps' design spec (29 Nov 2026): a HOLD is an amber ring on the rail and the word HOLD in an
+  amber outline, never the filled red of a failure; a HOLD whose record says the v1 legs were refused (`v1.refused`)
+  is critical, filled red with the words "v1 legs refused", because the legs must be rebuilt and Start of Day rerun.
+  Running and queued steps are neutral (amber is a HOLD's and a warning's).
+- **What a start went ahead despite** (edited tracked files, the other PC's newer data, a claim not checked, not the
+  task's PC: below) is said once, under the line that says whose day it is ("Started with: ..."), naming the task when
+  only some runs started with it; before, every row repeated it.
 - **Order**: put a task after the ones it needs; Run all never starts a task after a failure.
 - Each run writes `logs/tasks/<id>_<time>.log`; the last run of every task is kept in `logs/tasks_state.json`, so
   "done today" survives a launcher restart. A task left running when the launcher restarted is followed by its pid
@@ -138,11 +145,11 @@ Add a task to [`tasks.yaml`](tasks.yaml); nothing else changes:
   (`MachineSync\machine.txt`): not started. **GitHub unreachable** (team review, 20 Nov 2026, trade operations 9,
   architect 3: GitHub was a hard dependency of every press): IBKR's run lock refuses a second run of a book in the
   book's own database, whoever starts it. So a PC that is the day's recorded holder (`MachineSync\daily_claim.json`:
-  it claimed the day earlier, or its sync saw it hold the day) starts anyway, and the run's row says "Started with:
+  it claimed the day earlier, or its sync saw it hold the day) starts anyway, and the page says "Started with:
   GitHub could not be reached (...), so the day's claim was not checked there ...". Any other PC is refused, and the
   page offers **Start without the claim** with a plain warning: only if the other PC is off or is not running the
   day's daily tasks (nothing stops a second Start of Day on the other PC). Starting without the claim records this
-  PC as the day's holder in `daily_claim.json` and says so on the row; once GitHub answers again the next press
+  PC as the day's holder in `daily_claim.json` and says so on the page; once GitHub answers again the next press
   claims the day there as usual (a holder already on GitHub is still refused). The reminder is not shown on the PC
   that does not hold the day. See `machine_sync/` and `docs/superpowers/specs/2026-11-17-two-way-machine-sync-design.md`.
 - **In step before a daily start**: before claiming the day, the launcher checks every repo the task uses (from its
@@ -153,7 +160,7 @@ Add a task to [`tasks.yaml`](tasks.yaml); nothing else changes:
   edited or staged tracked files (Start of Day rewrites some of Trend's itself, committed hours later; the day's
   first start records them in the claim), and newer data the other PC's note lists in the daily tasks' repos that is not here yet (up to 5
   files, each with why: "should arrive with the next sync", "laptop last seen 70 min ago", "open or in use here",
-  "held deletion (needs --allow-deletes)", "held while a daily task runs here"). The row then says "Started with:
+  "held deletion (needs --allow-deletes)", "held while a daily task runs here"). The page then says "Started with:
   ...". Untracked files are fine. The claim's commit message lists each repo's commit below its first line (`Trend
   <sha>`, then `+edits: Trend 2 files` when there are edits). That record is the day's first start's: later presses
   (re-runs, the cycle's Start trading) re-use the claim and leave its message as it was; a take-over writes a new one.
@@ -167,10 +174,10 @@ Add a task to [`tasks.yaml`](tasks.yaml); nothing else changes:
   on the VPS. On this PC all three products will HOLD unless the VPS has built today's legs (Trend's
   data/indicators/v1/engine_<t>.json). This PC has no engine_<t>.json yet. Start anyway?" ("Reserve ... anyway?"
   for **Run today here** and **Reserve a day**, after which the VPS would leave the day to this PC). A yes starts it
-  and the row says "Started with: Started on the desktop after the warning", also on the launcher's console; an API
+  and the page says "Started on the desktop after the warning.", also on the launcher's console; an API
   call without `off_machine=true` stays refused. No question once `built` (the VPS's engine report for t, brought
   by Machine sync) is here with every leg's status `ok` (nor JPMaQS loaded): that run reads the very legs the VPS
-  built, so the row only notes "Not the vps: its engine_<t>.json is here with every leg ok"; asking when nothing is
+  built, so the page only notes "Not the vps: its engine_<t>.json is here with every leg ok"; asking when nothing is
   wrong would teach people to click through it, and Trend's v1 panel still checks the legs themselves (a refusal
   there is a HOLD with its why, as before). A report with a leg not ok still asks, and says which. Nothing changes
   on the VPS: its automatic 09:30 start (`auto.pc` must be the same PC), its reminders and its presses
@@ -197,7 +204,10 @@ Add a task to [`tasks.yaml`](tasks.yaml); nothing else changes:
   Serves `static/index.html` at `/`. On the PC a task's `auto` names (tasks.yaml), once `MachineSync\auto_start.on`
   exists there, it starts that task by itself when due (`task_runner.auto_tick`, every minute).
 - `static/index.html` — fetches `/api/apps` once to build the cards, then
-  polls `/api/status` every 3s. No app-specific code in here.
+  polls `/api/status` every 3s. No app-specific code in here. One column up to 1279 px wide (and on phones); from
+  1280 px a 72rem page in two columns, the day's run on the left and the dashboards on the right.
+- `static/fonts/` — IBM Plex Sans Condensed (400, 500, 600; latin and latin-ext), the files of `@fontsource` 5.3.0
+  that Trend's and IBKR's dashboards use, with its SIL Open Font License beside them: the page needs no network.
 
 Stopping looks up *whatever process is currently listening on the configured
 port* rather than remembering what it started — so Stop still works even if
