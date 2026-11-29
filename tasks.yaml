@@ -61,7 +61,7 @@
   # Asked before a start or "Run today here" there, unless the VPS's engine report for t is here with every leg ok.
   warn_unless_machine:
     pc: vps
-    text: "The v1 legs are built only on the VPS. On this PC all three products will HOLD unless the VPS has built today's legs (Trend's data/indicators/v1/engine_{t}.json)."
+    text: "The v1 legs are built only on the VPS. On this PC all three products will HOLD unless the VPS has built the legs for {t}."
     built: ../Trend/AIJPMT1A_build/data/indicators/v1/engine_{t}.json
 
 - id: ibkr-paper-cycle

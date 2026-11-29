@@ -432,7 +432,9 @@ function stateText(t) {
     const end = r.finished || r.started;
     const ended = isToday(end) ? hhmm(end) : `${end.slice(0, 10)} ${hhmm(end)}`;
     const today = isToday(end) ? ". No trade files today, IBKR keeps yesterday's positions" : "";
-    const exit = r.exit_code === 2 ? "" : `. The run then ended with exit ${r.exit_code}: see its log`;
+    // only a recorded exit other than HOLD's 2 is worth a word (code review, 29 Nov 2026: "exit undefined")
+    const exit = typeof r.exit_code === "number" && r.exit_code !== 2
+      ? `. The run then ended with exit ${r.exit_code}: see its log` : "";
     return `HOLD at ${ended}: ${r.hold}${today}${exit}`;
   }
   if (r.state === "failed") return `Failed ${where}, ${at}`;
