@@ -14,6 +14,10 @@ run lock now refuses a second run of a book in the book's own database, whoever 
 asked for the day's claim, a PC that is the day's recorded holder (MachineSync\\daily_claim.json) starts anyway with
 a warning on the page; any other PC is refused with an offer to start without the claim, which the page asks about
 with a plain warning, and which then records this PC as the day's holder.
+
+A task with `warn_unless_machine` (Start of Day: its v1 legs are built only on the VPS; review, 29 Nov 2026) is
+refused on any other PC, before anything is claimed, with an offer the page asks about ("off_machine"), unless the
+VPS's report of the legs is already here (machine_warning.py); "Run today here" on such a PC asks the same.
 """
 import json
 import os
@@ -24,6 +28,7 @@ import time
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
+import machine_warning
 import progress
 import reminder
 from elsewhere import Elsewhere, hold_reason, read_record
@@ -139,7 +144,9 @@ class TaskRunner:
         # be running: force_take_over=True)
         # "start_without_claim": GitHub could not be asked and this PC is not the day's recorded holder
         # (without_claim=True)
+        # "off_machine": this PC is not the one the task's `warn_unless_machine` names (off_machine=True)
         self.offers: dict[str, str] = {}
+        self.reserve_offer: str | None = None  # after a refused reserve: "off_machine" (reserve's off_machine=True)
         self.warnings: dict[str, list[str]] = {}  # task id -> what the last start went ahead despite (the page shows)
         self.run_all_refusal: dict | None = None  # the start that stopped the last Run all, for the page to show
         self.start_lock = threading.Lock()
@@ -309,6 +316,32 @@ class TaskRunner:
                 f"{day}'s daily tasks: IBKR's run lock refuses a second run of the book on its database, but "
                 "nothing stops a second Start of Day on another PC.")
 
+    def _check_machine(self, task: TaskConfig, machine: str | None, confirmed: bool, day: str | None = None,
+                       action: str = "Started") -> str | None:
+        """None when the task may start on this PC (tasks.yaml `warn_unless_machine`, machine_warning.check): on the
+        PC it names; elsewhere with a note kept with the run once that PC's report for the day is here; elsewhere
+        after the person said yes (`confirmed`: a warning kept with the run, and on the console). Else the warning,
+        for the page to ask about. With `day` ("Run today here" or a later day: action "Reserved"), that day's, and
+        nothing is kept for a run."""
+        found = machine_warning.check(task, machine, day or self._day(task))
+        if found is None:
+            return None
+        here = f"the {machine}" if machine else "this PC"
+        if not found.confirm:
+            if day is None:
+                self._warn(task.id, found.text)
+            return None
+        if confirmed:
+            if day is None:
+                self._warn(task.id, f"{action} on {here} after the warning: {found.text}")
+            print(f"[launcher] WARNING: {task.label}: {action.lower()} on {here}, not the "
+                  f"{task.warn_unless_machine.pc}, after the warning: {found.text}")
+            return None
+        pc = task.warn_unless_machine.pc
+        if not machine:
+            return f"This PC has no name (MachineSync\\machine.txt is missing), so it is not the {pc}. {found.text}"
+        return f"This PC is the {machine}, not the {pc}. {found.text}"
+
     def _recorded_holder(self, task: TaskConfig, day: str, machine: str) -> bool:
         return any(c["claim"] == task.claim and c["day"] == day and c["holder"] == machine
                    for c in read_claims(self.sync_dir))
@@ -421,11 +454,14 @@ class TaskRunner:
         claimed = [t for t in self.tasks.values() if t.claim]
         return next((t for t in claimed if not t.claim_day), claimed[0] if claimed else None)
 
-    def reserve(self, day: str | None = None, now: datetime | None = None) -> tuple[str | None, str]:
+    def reserve(self, day: str | None = None, now: datetime | None = None,
+                off_machine: bool = False) -> tuple[str | None, str]:
         """"Run today here", or a later day: claim the daily tasks' day (Start of Day's: _day_task) for this PC without
-        starting anything, so a PC that starts them by itself (`auto`) leaves that day to this one. Returns (why not,
-        or None; the day)."""
+        starting anything, so a PC that starts them by itself (`auto`) leaves that day to this one. On a PC that is
+        not the one Start of Day's `warn_unless_machine` names, refused with that warning first (self.reserve_offer
+        "off_machine"; off_machine=True: the person said yes). Returns (why not, or None; the day)."""
         now = now or datetime.now(UTC)
+        self.reserve_offer = None
         task = self._day_task()
         if task is None:
             return "no task here is a daily task (tasks.yaml claim)", day or ""
@@ -440,6 +476,9 @@ class TaskRunner:
         machine = self._machine()
         if not machine:
             return f"this PC has no sync tool installed ({self.sync_dir}\\machine.txt is missing)", day
+        if refused := self._check_machine(task, machine, off_machine, day=day, action="Reserved"):
+            self.reserve_offer = "off_machine"  # nothing claimed: the page asks, then reserves with off_machine
+            return refused, day
         res = self.claimer(task, day, machine, False, record=[f"reserved by hand on {machine}: nothing started"])
         if res.ok:
             # the code freeze (machine_sync.daily.code_frozen) runs from the claim's time: from the day itself, for a
@@ -469,8 +508,10 @@ class TaskRunner:
 
     # ----- actions -----
     def start(self, task_id: str, take_over: bool = False, allow_unsynced: bool = False,
-              force_take_over: bool = False, without_claim: bool = False) -> str | None:
-        """Starts the task unless it is already running, or (a task with `claim`) another PC holds today's claim, or
+              force_take_over: bool = False, without_claim: bool = False, off_machine: bool = False) -> str | None:
+        """Starts the task unless it is already running, or (a task with `warn_unless_machine`) this PC is not the
+        one it names and that PC's report for the day is not here (off_machine, the person's yes, starts it anyway;
+        asked first, before the sync lock and the claim), or (a task with `claim`) another PC holds today's claim, or
         this PC is not in step (a repo the task uses is off its default branch, has edited tracked files, commits
         not on GitHub or is split from it: allow_unsynced starts it anyway). A take-over is refused while the other
         PC's sync says it is on or running a daily task (force_take_over, a second confirmation, overrides it). GitHub
@@ -488,13 +529,17 @@ class TaskRunner:
                 self.warnings.pop(task_id, None)
                 if self.runs.get(task_id, {}).get("state") == "running":
                     return f"{task.label} is already running"
-            if not task.claim:
-                with self.lock:
-                    return self._spawn(task_id, task)
             machine = self._machine()
-            if not machine:
+            if task.claim and not machine:
                 return (f"{task.label}: this PC has no sync tool installed ({self.sync_dir}\\machine.txt is missing), "
                         "so it cannot check that the other PC has not started today's run; not started.")
+            # first: the person may say no, and nothing is claimed or waited for meanwhile
+            if refused := self._check_machine(task, machine, off_machine):
+                self.offers[task_id] = "off_machine"
+                return refused
+            if not task.claim:
+                with self.lock:
+                    return self._spawn(task_id, task, self.warnings.get(task_id))
             if not sync_lock.acquire(self.sync_dir, wait_s=self.sync_wait_s):
                 pid = sync_lock.holder_pid(self.sync_dir)
                 return (f"{task.label}: this PC's sync is busy (MachineSync\\run.lock"
@@ -515,7 +560,7 @@ class TaskRunner:
                     warnings = self._start_warnings(task, cfg)
                 except Exception as err:  # noqa: BLE001 - a warning that cannot be worked out is itself one
                     warnings = [f"could not check for edited files ({type(err).__name__}: {err})"]
-                self.warnings[task_id] = warnings
+                self.warnings[task_id] = [*self.warnings.get(task_id, []), *warnings]  # after the machine's note
                 try:  # into the claim: the code it runs on
                     record = startcheck.code_record(cfg, self._task_repos(cfg, task))
                 except Exception as err:  # noqa: BLE001 - the record is for later reading: never stops a start

@@ -158,6 +158,23 @@ Add a task to [`tasks.yaml`](tasks.yaml); nothing else changes:
   <sha>`, then `+edits: Trend 2 files` when there are edits). That record is the day's first start's: later presses
   (re-runs, the cycle's Start trading) re-use the claim and leave its message as it was; a take-over writes a new one.
   Run all stops at a refused start and the page shows that refusal, with its offer, as for a single start.
+- **The PC a task belongs on** (optional, `warn_unless_machine`; review, 29 Nov 2026). Trend's Start of Day builds
+  the six v1 macro legs only on the VPS (its v1 engine, `C:\V1Engine\User`): on the desktop or laptop its v1 panel
+  is refused unless the VPS built that day's legs, and MTFA, MTFB and MTFC all HOLD (exit 2), a lost day. So the
+  task names its PC (`pc: vps`, as `MachineSync\machine.txt` names each PC; no host name), and on any other PC a
+  start is refused before anything is claimed or waited for: Start, the reminder's Start, Take over and Run all
+  (which stops there) all get the page's question "This PC is the desktop, not the vps. The v1 legs are built only
+  on the VPS. On this PC all three products will HOLD unless the VPS has built today's legs (Trend's
+  data/indicators/v1/engine_<t>.json). This PC has no engine_<t>.json yet. Start anyway?" ("Reserve ... anyway?"
+  for **Run today here** and **Reserve a day**, after which the VPS would leave the day to this PC). A yes starts it
+  and the row says "Started with: Started on the desktop after the warning", also on the launcher's console; an API
+  call without `off_machine=true` stays refused. No question once `built` (the VPS's engine report for t, brought
+  by Machine sync) is here with every leg's status `ok` (nor JPMaQS loaded): that run reads the very legs the VPS
+  built, so the row only notes "Not the vps: its engine_<t>.json is here with every leg ok"; asking when nothing is
+  wrong would teach people to click through it, and Trend's v1 panel still checks the legs themselves (a refusal
+  there is a HOLD with its why, as before). A report with a leg not ok still asks, and says which. Nothing changes
+  on the VPS: its automatic 09:30 start (`auto.pc` must be the same PC), its reminders and its presses
+  (`machine_warning.py`).
 
 ## How it works
 
@@ -171,10 +188,12 @@ Add a task to [`tasks.yaml`](tasks.yaml); nothing else changes:
   or abandoned.
 - `reminder.py` — whether a task's reminder is due: Start of Day's (a record for the day), and the IBKR cycle's two
   presses (its heartbeat, after Start of Day's GO).
+- `machine_warning.py` — whether a start on this PC asks first (`warn_unless_machine`: Start of Day off the VPS).
 - `app.py` — thin FastAPI layer: `/api/apps`, `/api/status`,
   `/api/start/{id}`, `/api/stop/{id}`; `/api/tasks`, `/api/tasks/run-all`,
   `/api/tasks/{id}/start|stop|log|preview`; `/api/tasks` also lists the
-  reminders due and whose day it is; `/api/day/reserve[?day=YYYY-MM-DD]` is "Run today here" (or a later day).
+  reminders due and whose day it is; `/api/day/reserve[?day=YYYY-MM-DD]` is "Run today here" (or a later day);
+  `off_machine=true` on a start or a reserve is the person's yes to `warn_unless_machine`.
   Serves `static/index.html` at `/`. On the PC a task's `auto` names (tasks.yaml), once `MachineSync\auto_start.on`
   exists there, it starts that task by itself when due (`task_runner.auto_tick`, every minute).
 - `static/index.html` — fetches `/api/apps` once to build the cards, then

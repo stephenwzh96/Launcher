@@ -85,6 +85,14 @@ class RemindConfig(BaseModel):
 AUTO_SWITCH = "auto_start.on"  # in MachineSync: the PC named by `auto.pc` starts tasks by itself only while it exists
 
 
+def _known_pc(pc: str, field: str) -> str:
+    from machine_sync.settings import MACHINES
+
+    if pc not in MACHINES:
+        raise ValueError(f"{field} must be one of {MACHINES}, not {pc!r}")
+    return pc
+
+
 class AutoConfig(BaseModel):
     """The task starts by itself on one PC (tasks.yaml `auto`; three-machine design, 20 Nov 2026: the VPS runs the
     day unless another PC has claimed it). On a weekday in the task's timezone, from `at`, when the task is due by
@@ -99,17 +107,33 @@ class AutoConfig(BaseModel):
     @field_validator("pc")
     @classmethod
     def _known_pc(cls, pc: str) -> str:
-        from machine_sync.settings import MACHINES
-
-        if pc not in MACHINES:
-            raise ValueError(f"auto.pc must be one of {MACHINES}, not {pc!r}")
-        return pc
+        return _known_pc(pc, "auto.pc")
 
     @field_validator("at")
     @classmethod
     def _clock_time(cls, at: str) -> str:
         time.fromisoformat(at)  # ValueError: not HH:MM
         return at
+
+
+class MachineWarnConfig(BaseModel):
+    """A start of the task on any PC but `pc` asks first (tasks.yaml `warn_unless_machine`; review, 29 Nov 2026).
+    Trend's Start of Day builds the six v1 macro legs only on the VPS (its v1 engine, C:\\V1Engine\\User); on the
+    desktop or laptop its v1 panel is refused unless the VPS built that day's legs, and MTFA, MTFB and MTFC all HOLD.
+    This PC is the one MachineSync\\machine.txt names. On `pc` itself nothing is asked, so its automatic start and
+    its presses go ahead as before (machine_warning.py)."""
+    pc: str  # the PC the task belongs on (machine_sync.settings.MACHINES)
+    # the warning, for the page's question (which adds "Start anyway?"); {t}: the decision date, {pc}: the PC
+    text: str
+    # optional: the report `pc`'s run leaves for decision date t (relative to Marco/, {t} as YYYY-MM-DD), which
+    # Machine sync brings to the other PCs; its `legs` each have a `status` (Trend's v1 engine report). Once it is
+    # here with every leg "ok", a start elsewhere goes ahead with a note kept with the run instead of the question.
+    built: str | None = None
+
+    @field_validator("pc")
+    @classmethod
+    def _known_pc(cls, pc: str) -> str:
+        return _known_pc(pc, "warn_unless_machine.pc")
 
 
 class TaskConfig(BaseModel):
@@ -147,6 +171,8 @@ class TaskConfig(BaseModel):
     # JSON answer on that day's run on whichever PC holds it (elsewhere.py), shown on the other PCs' pages. Without
     # it, a task with `remind.record` is shown from its record and progress file.
     elsewhere_cmd: list[str] | None = None
+    # optional: a start (or "Run today here") on any PC but the one named asks first (MachineWarnConfig)
+    warn_unless_machine: MachineWarnConfig | None = None
 
     @field_validator("claim_day")
     @classmethod
@@ -159,6 +185,14 @@ class TaskConfig(BaseModel):
     def _auto_needs_claim_and_remind(self) -> "TaskConfig":
         if self.auto and not (self.claim and self.remind):
             raise ValueError("auto needs claim (one PC per day) and remind (when the task is due)")
+        return self
+
+    @model_validator(mode="after")
+    def _auto_on_its_own_pc(self) -> "TaskConfig":
+        if self.auto and self.warn_unless_machine and self.auto.pc != self.warn_unless_machine.pc:
+            # nobody is there to answer the question: the automatic start would be refused every day
+            raise ValueError(f"auto.pc ({self.auto.pc}) must be warn_unless_machine.pc "
+                             f"({self.warn_unless_machine.pc})")
         return self
 
     def resolved_cwd(self) -> Path:
@@ -187,6 +221,11 @@ class TaskConfig(BaseModel):
     def resolved_go(self, t: str) -> Path | None:
         """Start of Day's record for decision date t, whose verdict gates the cycle's reminder, from `remind`."""
         return (MARCO_DIR / self.remind.go.format(t=t)).resolve() if self.remind and self.remind.go else None
+
+    def resolved_built(self, t: str) -> Path | None:
+        """The report the task's own PC leaves for decision date t, from `warn_unless_machine.built`."""
+        rule = self.warn_unless_machine
+        return (MARCO_DIR / rule.built.replace("{t}", t)).resolve() if rule and rule.built else None
 
 
 def load_apps(path: Path) -> list[AppConfig]:

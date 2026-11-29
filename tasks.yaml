@@ -26,6 +26,13 @@
 # readiness list; delete it to stop). A day another PC has claimed ("Run today here" there, or a press) is left to
 # it. With LAUNCHER_NOTIFY (a PowerShell script taking -Message, e.g. C:\IBC\send-alert.ps1) each automatic start,
 # and each day left to another PC, is also sent on.
+# warn_unless_machine (optional; review, 29 Nov 2026): the PC the task belongs on (`pc`, as MachineSync\machine.txt
+# names it). On any other PC a start (Start, the reminder's Start, Take over, Run all) and "Run today here" / "Reserve
+# a day" are refused with `text` ({t}: the decision date, {pc}) until the person confirms it on the page ("Start
+# anyway?"); the confirmed start is noted on its row and on the launcher's console. No question once `built` (the
+# report `pc`'s run leaves for t, {t}; brought by Machine sync) is here with every leg's status "ok": the start then
+# goes ahead with a note on its row. Never asked on `pc` itself, so its automatic start (`auto`, which must name the
+# same PC) and its reminders are unchanged. See machine_warning.py.
 
 - id: aijpmt1a-refresh
   label: MTFA Start of Day
@@ -49,6 +56,13 @@
   auto:  # the VPS starts it at 09:30 unless another PC holds the day (only once its MachineSync\auto_start.on exists)
     pc: vps
     at: "09:30"
+  # the six v1 legs are built only on the VPS (its v1 engine, C:\V1Engine\User; Trend DECISIONS 2026-11-29): on the
+  # desktop or laptop the v1 panel is refused, and all three products HOLD (exit 2), unless the VPS built t's legs.
+  # Asked before a start or "Run today here" there, unless the VPS's engine report for t is here with every leg ok.
+  warn_unless_machine:
+    pc: vps
+    text: "The v1 legs are built only on the VPS. On this PC all three products will HOLD unless the VPS has built today's legs (Trend's data/indicators/v1/engine_{t}.json)."
+    built: ../Trend/AIJPMT1A_build/data/indicators/v1/engine_{t}.json
 
 - id: ibkr-paper-cycle
   label: IBKR paper cycle

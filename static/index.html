@@ -592,9 +592,17 @@ function renderDay(day, tasks) {
   $("#run-here").hidden = Boolean(day.holder);
 }
 
-async function reserveDay(day) {
-  const query = day ? `?day=${encodeURIComponent(day)}` : "";
-  const data = await (await fetch(`/api/day/reserve${query}`, { method: "POST" })).json();
+async function reserveDay(day, offMachine = false) {
+  const query = new URLSearchParams();
+  if (day) query.set("day", day);
+  if (offMachine) query.set("off_machine", "true");
+  const qs = query.toString();
+  const data = await (await fetch(`/api/day/reserve${qs ? "?" + qs : ""}`, { method: "POST" })).json();
+  // not the PC Start of Day belongs on (tasks.yaml warn_unless_machine: the VPS builds the v1 legs): ask first
+  if (!data.ok && data.offer === "off_machine" && !offMachine) {
+    if (confirm(`${data.errors.join("\n")}\n\nReserve ${data.day} for this PC anyway?`)) return reserveDay(day, true);
+    return refreshTasks();
+  }
   alert(data.ok ? `${data.day} is this PC's: no other PC starts that day's run by itself.` : data.errors.join("\n"));
   refreshTasks();
 }
@@ -654,6 +662,7 @@ async function startTask(id, opts = {}) {
   if (opts.allowUnsynced) query.set("allow_unsynced", "true");
   if (opts.forceTakeOver) query.set("force_take_over", "true");
   if (opts.withoutClaim) query.set("without_claim", "true");
+  if (opts.offMachine) query.set("off_machine", "true");
   const qs = query.toString();
   const url = `/api/tasks/${id}/start${qs ? "?" + qs : ""}`;
   const data = await (await fetch(url, { method: "POST" })).json();
@@ -665,7 +674,11 @@ async function startTask(id, opts = {}) {
 function answerRefusal(id, data, opts = {}, prefix = "") {
   const t = tasksById[id];
   const said = prefix + (data.errors || []).join("\n");
-  if (data.offer === "take_over" && !opts.takeOver) {
+  if (data.offer === "off_machine" && !opts.offMachine) {
+    // not the PC the task belongs on (tasks.yaml warn_unless_machine): Start of Day's v1 legs are built only on the
+    // VPS, so here all three products HOLD unless the VPS built the day's legs (review, 29 Nov 2026)
+    if (confirm(`${said}\n\nStart anyway?`)) return startTask(id, { ...opts, offMachine: true });
+  } else if (data.offer === "take_over" && !opts.takeOver) {
     // another PC started today's daily run: taking over is only for a run that ended or a PC that is off
     const ask = `${said}\n\nTake over today's run from ${data.claimed_by} and start ${t.label} `
       + "on this PC? Only do this if that PC's run has ended or that PC is off: two runs on one day can "
