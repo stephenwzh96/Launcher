@@ -513,7 +513,9 @@ function stateText(t) {
   // Refused v1 legs hold all three products until they are rebuilt: said first, with any other why after them.
   if (r.state === "failed" && r.hold) {
     const end = r.finished || r.started;
-    const exit = r.exit_code === 2 ? "" : `. The run then ended with exit ${r.exit_code}: see its log`;
+    // only a recorded exit other than HOLD's 2 is worth a word (code review, 29 Nov 2026: "exit undefined")
+    const exit = typeof r.exit_code === "number" && r.exit_code !== 2
+      ? `. The run then ended with exit ${r.exit_code}: see its log` : "";
     if (r.v1_refused) {
       const also = r.hold.startsWith("the v1 legs are refused") ? "" : `; also ${r.hold}`;
       const means = isToday(end)

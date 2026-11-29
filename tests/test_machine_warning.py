@@ -25,7 +25,7 @@ SYD = ZoneInfo("Australia/Sydney")
 MONDAY = "2026-11-23"  # its Start of Day decides Friday 20 Nov
 LEGS = ("GR", "INF", "TOT", "MP2Y", "RISK", "REER")
 TEXT = ("The v1 legs are built only on the VPS. On this PC all three products will HOLD unless the VPS has built "
-        "today's legs (Trend's data/indicators/v1/engine_{t}.json).")
+        "the legs for {t}.")
 
 
 class FakeClaimer:
@@ -97,7 +97,8 @@ class DecisionTest(Case):
             found = machine_warning.check(self.sod(), pc, MONDAY)
             self.assertTrue(found.confirm, pc)
             self.assertIn("The v1 legs are built only on the VPS. On this PC all three products will HOLD", found.text)
-            self.assertIn("data/indicators/v1/engine_2026-11-20.json", found.text)  # Monday decides Friday
+            self.assertIn("the legs for 2026-11-20", found.text)  # Monday decides Friday
+            self.assertEqual(found.text.count("engine_2026-11-20.json"), 1, found.text)  # the report named once
             self.assertTrue(found.text.endswith("This PC has no engine_2026-11-20.json yet."), found.text)
 
     def test_another_pc_with_the_report_and_every_leg_ok_gets_a_note_only(self) -> None:
@@ -282,8 +283,7 @@ class RealTasksFileTest(unittest.TestCase):
         found = machine_warning.check(sod.model_copy(update={"warn_unless_machine": sod.warn_unless_machine.model_copy(
             update={"built": None})}), "desktop", MONDAY)
         self.assertEqual(found.text, "The v1 legs are built only on the VPS. On this PC all three products will HOLD "
-                                     "unless the VPS has built today's legs (Trend's "
-                                     "data/indicators/v1/engine_2026-11-20.json).")
+                                     "unless the VPS has built the legs for 2026-11-20.")
         self.assertIsNone(tasks["ibkr-paper-cycle"].warn_unless_machine)
 
 
