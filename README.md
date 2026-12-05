@@ -102,7 +102,7 @@ Add a task to [`tasks.yaml`](tasks.yaml); nothing else changes:
   ```yaml
     timezone: Australia/Sydney
     remind:
-      at: ["15:00", "15:30", "15:50"]
+      at: ["15:00", "15:30", "15:40"]
       heartbeat: ../IBKR/logs/heartbeat.json   # IBKR's IBKR_HEARTBEAT_FILE on this PC: change both together
       go: ../Trend/AIJPMT1A_build/data/logs/sod_{t}.json
   ```

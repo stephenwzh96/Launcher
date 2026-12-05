@@ -36,9 +36,9 @@
 
 - id: aijpmt1a-refresh
   label: MTFA Start of Day
-  summary: Fetches the data, waits for every market's close until 14:30, builds the six v1 macro legs (on the VPS), then writes the day's trade files for MTFA, MTFB and MTFC.
+  summary: Fetches the data, waits for every market's close until 13:45, builds the six v1 macro legs (on the VPS), then writes the day's trade files for MTFA, MTFB and MTFC.
   when: from 09:30
-  description: Free-source data, then waits for every market's close of the decision date (holidays excepted), until 14:30 Sydney at the latest, then panels, the six v1 macro legs all three products trade (GR, INF and REER refreshed beside the panel steps, then TOT, MP2Y and RISK and the v1 panel; Trend DECISIONS 2026-11-29), the monitoring runs and dashboards of MTFA, MTFB and MTFC, and the IBKR target envelopes of all three (MTFB's and MTFC's in their own folders). The legs are built only on the VPS (its v1 engine, C:\V1Engine\User); on the desktop or laptop all three HOLD (the v1 panel is refused) unless the VPS built that day's legs.
+  description: Free-source data, then waits for every market's close of the decision date (holidays excepted), until 13:45 Sydney at the latest, then panels, the six v1 macro legs all three products trade (GR, INF and REER refreshed beside the panel steps, then TOT, MP2Y and RISK and the v1 panel; Trend DECISIONS 2026-11-29), the monitoring runs and dashboards of MTFA, MTFB and MTFC, and the IBKR target envelopes of all three (MTFB's and MTFC's in their own folders). The legs are built only on the VPS (its v1 engine, C:\V1Engine\User); on the desktop or laptop all three HOLD (the v1 panel is refused) unless the VPS built that day's legs.
     Start any time from about 09:30 Sydney. About 90 min of work once the closes are in, the envelopes about 75 min after the last close (about 13:50 on a normal day, the run ends about 14:05), none after 15:15. Done = every envelope written; Failed with exit 2 = HOLD (no envelope at all; the row says why); Failed with exit 1 = MTFA's envelope is written but a clone's is not or a dashboard export failed, or a step stopped the run. data/logs/sod_<date>.json says which.
   cwd: ../Trend/AIJPMT1A_build
   cmd: ["../Trend/AIJPMT1A_build/.venv/Scripts/python.exe", "../Trend/AIJPMT1A_build/tools/daily_cycle.py"]
@@ -81,7 +81,7 @@
   again_label: Start trading  # the second press, once the first has built the list (the button says Rerun otherwise)
   timezone: Australia/Sydney  # the reminder's clock
   remind:  # the first press once Start of Day is GO, then the approval and Start trading (team review, 20 Nov 2026)
-    at: ["15:00", "15:30", "15:50"]
+    at: ["15:00", "15:30", "15:40"]  # last before winter's 15:45 Telegram approve-by (16:15 in summer; VPS, 3 Dec 2026)
     heartbeat: ../IBKR/logs/heartbeat.json  # IBKR's IBKR_HEARTBEAT_FILE on this PC: change both together
     go: ../Trend/AIJPMT1A_build/data/logs/sod_{t}.json
   auto:  # the first press, on the VPS once Start of Day says GO, not before 15:00 (the second follows the approval)
