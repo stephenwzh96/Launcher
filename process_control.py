@@ -4,6 +4,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from ctypes import wintypes
@@ -91,15 +92,30 @@ def find_pid_by_port(port: int) -> int | None:
     return None
 
 
-def start_process(proc: ProcessConfig, log_dir: Path) -> str | None:
-    """Starts proc unless already up. Returns an error message on failure, else None."""
+EARLY_EXIT_S = 5.0  # a server that dies at start (a missing tool, a bad port) ends within this; one that runs stays
+
+
+def _last_lines(path: Path, n: int = 3) -> str:
+    try:
+        lines = [ln.strip() for ln in path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    except OSError:
+        return ""
+    return " | ".join(lines[-n:])[-400:]
+
+
+def start_process(proc: ProcessConfig, log_dir: Path, early_exit_s: float = EARLY_EXIT_S) -> str | None:
+    """Starts proc unless already up. Returns an error message on failure, else None.
+
+    A process that ends within `early_exit_s` without its port coming up is a failed start, named with its log's last
+    lines (10 Dec 2026: both dashboards' packages were gone, `npm run dev` ended at once with "'vite' is not
+    recognized", and the page said nothing: Start answered ok and the row went back to Stopped)."""
     if is_up(proc):
         return None
     log_path = log_dir / proc.log
     env = {**os.environ, **proc.env}
     try:
         with open(log_path, "a") as log_file:
-            subprocess.Popen(
+            child = subprocess.Popen(
                 proc.resolved_cmd(),
                 cwd=str(proc.resolved_cwd()),
                 stdout=log_file,
@@ -109,6 +125,16 @@ def start_process(proc: ProcessConfig, log_dir: Path) -> str | None:
             )
     except OSError as e:
         return f"{proc.log}: failed to start ({e})"
+    deadline = time.monotonic() + early_exit_s
+    while time.monotonic() < deadline:
+        if child.poll() is not None:
+            if is_up(proc):  # it handed over to a server already listening
+                return None
+            why = _last_lines(log_path)
+            return f"{proc.log}: stopped at once (exit {child.returncode})" + (f": {why}" if why else "")
+        if is_up(proc):
+            return None
+        time.sleep(0.25)
     return None
 
 
