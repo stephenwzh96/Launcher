@@ -31,7 +31,7 @@ from pathlib import Path
 import machine_warning
 import progress
 import reminder
-from elsewhere import Elsewhere, hold_reason, read_record
+from elsewhere import Elsewhere, hold_reason, picked_up, read_record, record_view
 from config import AUTO_SWITCH, TaskConfig, claim_day_rule
 from machine_sync import claims as day_claims
 from machine_sync import runlock as sync_lock
@@ -45,6 +45,7 @@ SYNC_DIR = Path(os.environ.get("USERPROFILE", r"C:\Users\User")) / "MachineSync"
 SYNC_WAIT_S = 120  # a sync run takes seconds; its first run on a PC about a minute
 
 PROGRESS = re.compile(r"== (\d+)/(\d+) (.+)")
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
 TAIL_BYTES = 64_000
 SLACK = timedelta(seconds=60)
 STOP_GRACE_S = 20
@@ -756,6 +757,26 @@ class TaskRunner:
             return hold_reason(doc) or HOLD_NO_REASON
         return HOLD_NO_REASON if run.get("exit_code") == 2 else None
 
+    def _today_here(self, task: TaskConfig, today: date, now: datetime, machine: str | None) -> dict:
+        """What today's day says on this PC, beside its own last run (10 Dec 2026: the page showed Start of Day
+        "Failed" after its clones were rerun and delivered, and the IBKR cycle as a raw log line for hours):
+        - `record`: Start of Day's record for today's decision date (elsewhere.record_view), whoever wrote it;
+        - `cycle`: the IBKR cycle of today's trade day from its database (elsewhere.from_cycle), with `books`, the
+          trade files its run picked up (IBKR's ingest markers)."""
+        out: dict = {"record": None, "cycle": None}
+        t = reminder.decision_date(today).isoformat()
+        if task.remind and task.remind.record:
+            doc = read_record(task, t)
+            if doc:
+                out["record"] = {**record_view(doc, task), "t": t}
+        if task.elsewhere_cmd:
+            day = self._day(task, now)
+            view = self.elsewhere.view(task, day, today, machine or "this PC", now)
+            if view and view.get("state") != "todo":
+                dt = reminder.decision_date(date.fromisoformat(day)).isoformat()
+                out["cycle"] = {**view, "books": picked_up(task, dt), "t": dt}
+        return out
+
     def status(self, now: datetime | None = None) -> dict:
         now = now or datetime.now(UTC)
         out = []
@@ -785,9 +806,11 @@ class TaskRunner:
                     "elsewhere": None,
                 }
                 holder = self._holder_elsewhere(task, machine, now) if task.claim else None
+                today = now.astimezone(progress.zone(task.timezone)).date()
                 if holder:
-                    today = now.astimezone(progress.zone(task.timezone)).date()
                     item["elsewhere"] = self.elsewhere.view(task, self._day(task, now), today, holder, now)
+                else:
+                    item.update(self._today_here(task, today, now, machine))
                 if run:
                     text = _tail(self.log_dir / run["log"])
                     steps = PROGRESS.findall(text)
@@ -800,7 +823,7 @@ class TaskRunner:
                         "step": {"k": int(steps[-1][0]), "n": int(steps[-1][1]), "title": steps[-1][2].strip()}
                         if steps
                         else None,
-                        "last_line": lines[-1][-300:] if lines else "",
+                        "last_line": ANSI.sub("", lines[-1])[-300:] if lines else "",  # IBKR's coloured log
                         "progress": prog,
                         "warnings": run.get("warnings") or [],  # what its start went ahead despite
                         "hold": self._hold(task, run, prog),  # a Start of Day that held: why (None otherwise)

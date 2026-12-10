@@ -384,11 +384,25 @@ function away(t) {
   return t.elsewhere && !(t.run && t.run.state === "running") ? t.elsewhere : null;
 }
 
+// This PC holds the day: what today's records say beats the launcher's own run (10 Dec 2026). Start of Day's
+// record once its run has ended (a clone rerun by hand completes a day whose run ended with exit 1), and the IBKR
+// cycle from its database (its step, not a log line).
+function today(t) {
+  if (away(t) || t.queued) return null;
+  const r = t.run;
+  if (t.record && !(r && r.state === "running")) {
+    return { ...t.record, state: t.record.state === "partial" ? "done" : t.record.state };
+  }
+  if (t.cycle && (!r || r.state === "running" || r.state === "unknown" || isToday(r.started))) return t.cycle;
+  return null;
+}
+
 function stepState(t) {
   const r = t.run;
   const p = r && r.progress;
   if (t.queued) return "queued";
   if (away(t)) return away(t).state;
+  if (today(t)) return today(t).state;
   if (!r) return "todo";
   if (p && p.abandoned && r.state !== "stopped") return "abandoned";  // a run Stop ended says so instead
   if (r.state === "running" && p && p.stalled) return "stalled";
@@ -400,6 +414,7 @@ function stateText(t) {
   const r = t.run;
   if (t.queued) return "Queued";
   if (away(t)) return away(t).text;
+  if (today(t)) return todayText(t);
   if (!r) return "Not run yet";
   const at = isToday(r.started) ? hhmm(r.started) : `${r.started.slice(0, 10)} ${hhmm(r.started)}`;
   const step = r.step ? `step ${r.step.k} of ${r.step.n}: ${r.step.title}` : "";
@@ -449,10 +464,31 @@ function stateText(t) {
   return `Result unknown: the launcher restarted during the run, ${at}`;
 }
 
-// While it runs: a finish after the task's deliver-by time, and running on battery.
+function todayText(t) {
+  const v = today(t);
+  const r = t.run;
+  let text = v.text;
+  if (t.record && v.state === "done" && r && r.state === "failed" && isToday(r.started)) {
+    text += `. The run started at ${hhmm(r.started)} ended with exit ${r.exit_code}; the missing books were made after it`;
+  }
+  if (t.cycle && v === t.cycle && t.cycle.books) {
+    const got = Object.keys(t.cycle.books).filter(b => t.cycle.books[b]);
+    const missed = Object.keys(t.cycle.books).filter(b => !t.cycle.books[b]);
+    if (got.length) text += `. Trade files picked up: ${got.join(", ")}`;
+    if (got.length && missed.length) text += `; not picked up: ${missed.join(", ")}`;
+  }
+  return text;
+}
+
+// While it runs: a finish after the task's deliver-by time, and running on battery. Once Start of Day has ended:
+// what its record notes (a clone without a trade file, old or partial data, a failed export).
 function warnText(t) {
   const r = t.run;
   const p = r && r.progress;
+  if (t.record && today(t) && today(t) !== t.cycle) {
+    const short = t.record.state === "partial" ? "A clone has no trade file today. " : "";
+    return `${short}${t.record.notes ? `${t.record.notes}.` : ""}`.trim();
+  }
   if (!p || r.state !== "running" || p.abandoned) return "";
   const out = [];
   if (p.late) {
@@ -466,7 +502,8 @@ function warnText(t) {
 
 function barWidth(t) {
   const r = t.run;
-  if (away(t)) return { done: 100, failed: 100, running: 50, stalled: 50 }[away(t).state] || 0;
+  const v = away(t) || today(t);
+  if (v) return { done: 100, failed: 100, running: 50, stalled: 50 }[v.state] || 0;
   if (!r || t.queued) return 0;
   if (r.state === "done") return t.done_today ? 100 : 0;
   if (!r.step) return 2;
@@ -503,7 +540,8 @@ function renderTask(t) {
   runWarn.textContent = warn;
   runWarn.hidden = !warn;
   runWarn.classList.toggle("late", Boolean(t.run && t.run.progress && t.run.progress.late));
-  const notes = (!away(t) && t.run && t.run.warnings) || [];  // what this run's start went ahead despite
+  // what this run's start went ahead despite: today's run only (an old note read as today's problem, 10 Dec 2026)
+  const notes = (!away(t) && t.run && isToday(t.run.started) && t.run.warnings) || [];
   // one line each: a note that lists files keeps its head ("the laptop's newer data is not here yet (111 files)");
   // the whole text is on hover and in the log
   const brief = n => (n.length > 140 && n.includes(": ") ? n.slice(0, n.indexOf(": ")) : n);
@@ -515,7 +553,8 @@ function renderTask(t) {
   $(".desc", el).textContent = t.description;
   $(".bar", el).hidden = !["running", "failed", "stopped", "stalled", "abandoned"].includes(state);
   $(".bar > span", el).style.width = `${barWidth(t)}%`;
-  const last = !away(t) && t.run && t.run.state !== "done" ? t.run.last_line || "" : "";
+  // the run's last log line, while today's records do not already say more
+  const last = !away(t) && !today(t) && t.run && t.run.state !== "done" ? t.run.last_line || "" : "";
   $(".last-line", el).textContent = last;
   $(".last-line", el).hidden = !last;
   const start = $(".start", el);
@@ -565,7 +604,7 @@ async function refreshTasks() {
     if (t.has_preview && lastState[t.id] === "running" && state !== "running") loadPreview(t.id, true);
     lastState[t.id] = state;
   }
-  const done = tasks.filter(t => t.done_today || (away(t) && away(t).state === "done")).length;
+  const done = tasks.filter(t => t.done_today || ((away(t) || today(t)) || {}).state === "done").length;
   const busy = data.running_all || tasks.some(t => t.run && t.run.state === "running");
   $("#run-count").textContent = tasks.length ? `${done} of ${tasks.length} done today` : "";
   const all = $("#run-all");

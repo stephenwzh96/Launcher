@@ -11,7 +11,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from config import RemindConfig, TaskConfig
-from elsewhere import Elsewhere, from_cycle, from_record
+from elsewhere import Elsewhere, from_cycle, from_record, picked_up
 from machine_sync.daily import record_claim
 from task_runner import TaskRunner
 
@@ -54,7 +54,8 @@ class ElsewhereCase(unittest.TestCase):
     def test_a_go_record_is_done_with_its_time(self) -> None:
         self.record("GO")
         view = from_record(self.sod(), MONDAY, NOW, "vps")
-        self.assertEqual(view, {"holder": "vps", "state": "done", "text": "Done on the vps at 10:30: GO"})
+        self.assertEqual(view, {"holder": "vps", "state": "done", "text": "Done on the vps at 10:30: MTFA GO",
+                                "notes": ""})
 
     def test_a_hold_record_is_failed_and_says_why_and_what_it_means(self) -> None:
         """Review, 29 Nov 2026: the other PCs said HOLD and never why. The record's `reason` is Trend's `hold`; refused
@@ -112,8 +113,12 @@ class ElsewhereCase(unittest.TestCase):
         self.assertIn("Waiting for your approval on the vps", waiting["text"])
         trading = from_cycle(self.cycle_answer(approved_at="2026-11-23T04:02:22+00:00",
                                                approved_by="Stephen via Telegram"), task, "vps")
-        self.assertEqual(trading, {"holder": "vps", "state": "running", "text":
-                                   "Running on the vps: execute; approved by Stephen via Telegram at 15:02"})
+        self.assertEqual(trading["state"], "running")
+        self.assertTrue(trading["text"].startswith(
+            "Trading on the vps; approved by Stephen via Telegram at 15:02. It follows the night's trading windows"))
+        nothing = from_cycle(self.cycle_answer(approved_at="2026-11-23T04:07:04+00:00",
+                                               approved_by="auto: nothing to trade"), task, "vps")
+        self.assertTrue(nothing["text"].startswith("Trading on the vps; nothing to trade (15:07). "))
         done = from_cycle(self.cycle_answer(step="report", status="done", updated_at="2026-11-23T21:21:00+00:00"),
                           task, "vps")
         self.assertEqual(done["state"], "done")
@@ -155,7 +160,7 @@ class ElsewhereCase(unittest.TestCase):
         ew = Elsewhere(run=run, ttl_s=60)
         first = ew.view(self.cycle(), "2026-11-23", MONDAY, "vps", wait=True)
         again = ew.view(self.cycle(), "2026-11-23", MONDAY, "vps", wait=True)
-        self.assertEqual(first["text"], "Running on the vps: execute")
+        self.assertTrue(first["text"].startswith("Trading on the vps. "))
         self.assertEqual(again, first)
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][-3:], ["day", "--day", "2026-11-23"])
@@ -188,7 +193,8 @@ class ElsewhereCase(unittest.TestCase):
                 if machine == holder:
                     self.assertIsNone(item["elsewhere"], (machine, holder))
                 else:
-                    self.assertEqual(item["elsewhere"]["text"], f"Done on the {holder} at 10:30: GO", (machine, holder))
+                    self.assertEqual(item["elsewhere"]["text"], f"Done on the {holder} at 10:30: MTFA GO",
+                                     (machine, holder))
 
     def test_no_holder_yet_shows_nothing_elsewhere(self) -> None:
         item = self.runner_on("desktop", None).status(datetime(2026, 11, 23, 9, 0, tzinfo=SYD))["tasks"][0]
@@ -228,6 +234,52 @@ class ElsewhereCase(unittest.TestCase):
         self.assertIsNone(self.own_run(1, began, ended)["hold"])
         self.record("GO", finished=(ended - timedelta(seconds=20)).isoformat())
         self.assertIsNone(self.own_run(0, began, ended)["hold"])
+
+    # ----- 10 Dec 2026: the page shows what today's records say, on the PC that holds the day too -----
+    def test_a_go_record_names_every_book_and_a_clone_without_a_file(self) -> None:
+        clones = {"MTFB": {"verdict": "GO", "retried": "first try failed"},
+                  "MTFC": {"verdict": "HOLD", "hold": "the MTFC run failed (retried alone): exit 1"}}
+        self.record("GO", clones=clones)
+        view = from_record(self.sod(), MONDAY, NOW, "vps")
+        self.assertEqual(view["state"], "partial")
+        self.assertEqual(view["text"], "MTFA done on the vps at 10:30: MTFA GO, MTFB GO (retried alone), "
+                                       "MTFC HOLD (the MTFC run failed (retried alone): exit 1)")
+        self.record("GO", clones={"MTFB": {"verdict": "GO"}, "MTFC": {"verdict": "GO"}})
+        self.assertEqual(from_record(self.sod(), MONDAY, NOW, "vps")["text"],
+                         "Done on the vps at 10:30: MTFA GO, MTFB GO, MTFC GO")
+
+    def test_old_or_partial_data_is_noted(self) -> None:
+        carried = [{"leg": "GR", "cid": "CAD", "kind": "carried", "age_days": 13},
+                   {"leg": "GR", "cid": "SEK", "kind": "partial", "age_days": 1}]
+        self.record("GO", v1={"carried_inputs": carried}, export_failed={"MTFB": "exit 1"})
+        self.assertEqual(from_record(self.sod(), MONDAY, NOW, "vps")["notes"],
+                         "Old or partial data used (information only): GR CAD carried, 13 days old; GR SEK partial. "
+                         "Dashboard export failed: MTFB")
+
+    def test_the_holders_own_page_shows_the_record_over_a_failed_run(self) -> None:
+        """The run ended with exit 1 (the clones had no files); the clones were then rerun and the record says GO
+        for all three. The page reads the record, not only the run's exit."""
+        began, ended = datetime(2026, 11, 23, 9, 30, tzinfo=SYD), datetime(2026, 11, 23, 14, 23, tzinfo=SYD)
+        self.record("GO", finished="2026-11-23T04:07:22+00:00",
+                    clones={"MTFB": {"verdict": "GO"}, "MTFC": {"verdict": "GO"}})
+        runner = self.runner_on("vps", "vps")
+        (runner.log_dir / "sod.log").write_text("== 23/23 Run record\n", encoding="utf-8")
+        runner.runs["sod"] = {"state": "failed", "exit_code": 1, "pid": 0, "log": "sod.log",
+                              "started": began.astimezone().replace(tzinfo=None).isoformat(timespec="seconds"),
+                              "started_utc": began.astimezone(UTC).isoformat(timespec="seconds"),
+                              "finished": ended.astimezone().replace(tzinfo=None).isoformat(timespec="seconds")}
+        item = runner.status(ended + timedelta(hours=1))["tasks"][0]
+        self.assertIsNone(item["elsewhere"])
+        self.assertEqual(item["record"]["state"], "done")
+        self.assertEqual(item["record"]["text"], "Done at 15:07: MTFA GO, MTFB GO, MTFC GO")
+
+    def test_the_cycle_says_which_trade_files_it_picked_up(self) -> None:
+        folder = self.tmp / "data" / "book" / "ingested"
+        folder.mkdir(parents=True)
+        for book in ("MTFA", "MTFB"):
+            (folder / f"{book}_2026-11-20.json").write_text("{}")
+        task = TaskConfig(**{**self.cycle().model_dump(), "cwd": str(self.tmp)})
+        self.assertEqual(picked_up(task, "2026-11-20"), {"MTFA": True, "MTFB": True, "MTFC": False})
 
 
 if __name__ == "__main__":

@@ -63,26 +63,73 @@ def hold_reason(doc: dict) -> str | None:
     return why if len(why) <= REASON_MAX else why[:REASON_MAX - 1].rstrip() + "…"
 
 
+def products(doc: dict) -> tuple[str, list[str]]:
+    """A GO record's books in one line, and the clones that have no trade file. MTFA, then each clone from the
+    record's `clones` (GO, or HOLD with why). Before (10 Dec 2026) the page said only "GO", and on the PC that ran
+    it a day whose clones were rerun by hand stayed "Failed" (the first run's exit 1)."""
+    clones = doc.get("clones") if isinstance(doc.get("clones"), dict) else {}
+    parts, short = ["MTFA GO"], []
+    for name in sorted(clones):
+        c = clones[name] if isinstance(clones[name], dict) else {}
+        if str(c.get("verdict") or "").upper() == "GO":
+            parts.append(f"{name} GO" + (" (retried alone)" if c.get("retried") else ""))
+            continue
+        why = " ".join(str(c.get("hold") or c.get("failed") or c.get("skipped") or "no trade file").split())
+        parts.append(f"{name} HOLD ({why[:120]})")
+        short.append(name)
+    return ", ".join(parts), short
+
+
+def notes(doc: dict) -> str:
+    """What else a GO day carried, briefly: v1 inputs built on carried or partial data (Trend's record
+    `v1.carried_inputs`, information only) and dashboard exports that failed."""
+    out = []
+    v1 = doc.get("v1") if isinstance(doc.get("v1"), dict) else {}
+    carried = v1.get("carried_inputs")
+    if isinstance(carried, list):
+        def one(i: dict) -> str:
+            age = i.get("age_days")
+            old = f", {age} days old" if i.get("kind") == "carried" and isinstance(age, int) else ""
+            return f"{i.get('leg', '')} {i.get('cid') or i.get('source') or ''} {i.get('kind', '')}".strip() + old
+
+        names = [one(i) for i in carried if isinstance(i, dict)]
+        if names:
+            out.append("Old or partial data used (information only): " + "; ".join(names[:6])
+                       + (" …" if len(names) > 6 else ""))
+    failed = doc.get("export_failed")
+    if isinstance(failed, dict) and failed:
+        out.append(f"Dashboard export failed: {', '.join(sorted(failed))}")
+    return ". ".join(out)
+
+
+def record_view(doc: dict, task: TaskConfig, holder: str | None = None) -> dict:
+    """Start of Day's record as the page shows it: done (every book GO), partial (MTFA GO, a clone not), failed
+    (HOLD, or a run a step stopped). `holder`: another PC that ran it, named in the text."""
+    on = f" on the {holder}" if holder else ""
+    verdict = str(doc.get("verdict") or "").upper()
+    at = _hhmm(progress.when(doc.get("finished")), task)
+    when = f" at {at}" if at else ""
+    if verdict == "HOLD":
+        why = hold_reason(doc)
+        return {"state": "failed",
+                "text": f"HOLD{on}{when}: " + (f"{why}. No trade files today" if why else "no trade files today")
+                        + ", IBKR keeps yesterday's positions"}
+    if verdict != "GO":  # FAILED (a step stopped the run), or a record without a verdict: never a green Done
+        envelope = "MTFA's trade file was written" if doc.get("envelope") else "no trade file"
+        return {"state": "failed",
+                "text": f"{verdict or 'Not finished'}{on}{when}: {envelope}; see its log"}
+    books, short = products(doc)
+    return {"state": "partial" if short else "done", "notes": notes(doc),
+            "text": f"{'MTFA done' if short else 'Done'}{on}{when}: {books}"}
+
+
 def from_record(task: TaskConfig, today: date, now: datetime, holder: str) -> dict:
-    """Start of Day on `holder` for today's decision date: done (GO), failed (HOLD, with its why), running or not
-    started."""
+    """Start of Day on `holder` for today's decision date: done (every book GO), partial (a clone not), failed
+    (HOLD, with its why), running or not started."""
     t = reminder.decision_date(today).isoformat()
     doc = read_record(task, t)
     if doc is not None:
-        verdict = str(doc.get("verdict") or "").upper()
-        at = _hhmm(progress.when(doc.get("finished")), task)
-        when = f" at {at}" if at else ""
-        if verdict == "HOLD":
-            why = hold_reason(doc)
-            return {"holder": holder, "state": "failed",
-                    "text": f"HOLD on the {holder}{when}: " + (f"{why}. No trade files today" if why else
-                                                                "no trade files today")
-                            + ", IBKR keeps yesterday's positions"}
-        if verdict != "GO":  # FAILED (a step stopped the run), or a record without a verdict: never a green Done
-            envelope = "MTFA's envelope was written" if doc.get("envelope") else "no envelope"
-            return {"holder": holder, "state": "failed",
-                    "text": f"{verdict or 'Not finished'} on the {holder}{when}: {envelope}; see its log"}
-        return {"holder": holder, "state": "done", "text": f"Done on the {holder}{when}: GO"}
+        return {"holder": holder, **record_view(doc, task, holder)}
     p = progress.read(task.resolved_progress_file())
     if p and p.get("decision_date") == t and p.get("state") == "running":
         last = (progress.when(p.get("last_output_utc")) or progress.when(p.get("step_started_utc"))
@@ -108,7 +155,18 @@ def from_cycle(answer: dict, task: TaskConfig, holder: str, now: datetime | None
     step, status = c.get("step") or "", c.get("status") or ""
     approved = progress.when(c.get("approved_at"))
     updated = progress.when(c.get("updated_at"))
-    by = f"; approved by {c.get('approved_by')} at {_hhmm(approved, task)}" if approved else ""
+    who = str(c.get("approved_by") or "")
+    if not approved:
+        by = ""
+    elif who.startswith("auto"):  # "auto: nothing to trade" - IBKR approves an empty list itself
+        why = who.split(":", 1)[1].strip() if ":" in who else ""
+        by = f"; {why or 'approved automatically'} ({_hhmm(approved, task)})"
+    else:
+        by = f"; approved by {who} at {_hhmm(approved, task)}"
+    if status == "running" and step == "execute":  # hours at this step read as stuck (10 Dec 2026)
+        return {"holder": holder, "state": "running",
+                "text": f"Trading on the {holder}{by}. It follows the night's trading windows and the estimated "
+                        "books, and ends after the night's reconcile (about 08:20)"}
     if status == "done" and step == "report":
         return {"holder": holder, "state": "done", "text": f"Done on the {holder} at {_hhmm(updated, task)}{by}"}
     if status == "done":  # a step done, the next not begun: moving on, or stopped there
@@ -128,6 +186,14 @@ def from_cycle(answer: dict, task: TaskConfig, holder: str, now: datetime | None
         return {"holder": holder, "state": "running",
                 "text": f"Approved at {_hhmm(approved, task)} on the {holder}, waiting for Start trading"}
     return {"holder": holder, "state": "running", "text": f"Running on the {holder}: {step}{by}"}
+
+
+def picked_up(task: TaskConfig, t: str, books: tuple[str, ...] = ("MTFA", "MTFB", "MTFC")) -> dict[str, bool]:
+    """Which books' trade files for decision date t the IBKR cycle on this PC picked up (IBKR's ingest markers,
+    data/book/ingested/<book>_<t>.json under the task's cwd). On 10 Dec 2026 MTFC's file came 18 s after the pickup
+    and the page did not say so."""
+    folder = task.resolved_cwd() / "data" / "book" / "ingested"
+    return {b: (folder / f"{b}_{t}.json").exists() for b in books}
 
 
 class Elsewhere:
