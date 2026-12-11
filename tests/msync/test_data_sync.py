@@ -1,4 +1,5 @@
 import os
+import stat
 import time
 from pathlib import Path
 
@@ -311,6 +312,26 @@ class DataSyncTest(TempDirCase):
         self.lap.note_path("desktop").unlink()  # the desktop's note unreadable for a moment
         self.pc_run(self.lap)
         self.assertEqual(self.outbox_files(self.lap), ["Trend/data/big.csv"])
+
+    def test_read_only_file_leaves_the_outbox_once_delivered(self) -> None:
+        # Git makes its pack files read-only and Windows can neither delete nor replace a read-only file: the
+        # desktop's data step failed on every run from 8 to 11 Dec 2026 removing a delivered pack from its outbox
+        os.chmod(self.write(self.lap, "data/pack.idx", "v1"), stat.S_IREAD)
+        self.cycle(self.lap, self.desk)
+        self.assertEqual(self.read(self.desk, "data/pack.idx"), "v1")
+        self.pc_run(self.lap)  # the desktop has it now: the laptop's outbox lets it go
+        self.assertEqual(self.outbox_files(self.lap), [])
+
+    def test_read_only_staged_copy_gives_way_to_a_newer_version(self) -> None:
+        p = self.write(self.lap, "data/pack.idx", "v1")
+        os.chmod(p, stat.S_IREAD)
+        self.pc_run(self.lap)
+        os.chmod(p, stat.S_IWRITE)
+        self.write(self.lap, "data/pack.idx", "v2", age=300)
+        os.chmod(p, stat.S_IREAD)
+        self.pc_run(self.lap)  # the desktop has neither yet: the outbox now holds v2, and nothing half-written
+        self.assertEqual(self.outbox_files(self.lap), ["Trend/data/pack.idx"])
+        self.assertEqual((self.lap.own_outbox / "Trend" / "data" / "pack.idx").read_text(), "v2")
 
     def test_unreadable_file_does_not_stop_run(self) -> None:
         from msync.helpers import locked

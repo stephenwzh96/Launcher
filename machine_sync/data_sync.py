@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -333,14 +334,39 @@ def _ignored_here(cfg: Settings, rels: list[str]) -> set[str]:
     return allowed
 
 
+def _writable(path: Path) -> None:
+    """Clear a file's read-only flag. Git makes its pack files read-only, copy2 copies the flag, and Windows can
+    neither delete nor replace a read-only file: a read-only copy in the desktop's outbox stopped its data step (so its
+    note) from 8 to 11 Dec 2026."""
+    try:
+        mode = os.stat(path).st_mode
+        if not mode & stat.S_IWRITE:
+            os.chmod(path, mode | stat.S_IWRITE)
+    except OSError:
+        pass
+
+
+def _unlink(path: Path) -> None:
+    """Delete a file this tool wrote, read-only or not."""
+    try:
+        path.unlink(missing_ok=True)
+    except PermissionError:
+        _writable(path)
+        path.unlink(missing_ok=True)
+
+
 def _copy_atomic(src: Path, dst: Path) -> None:
+    """Copy into an outbox. The copy is never read-only, so the outbox can replace or remove it later."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(dst.name + ".msync-tmp")
     try:
         shutil.copy2(src, tmp)
+        _writable(tmp)
+        if dst.exists():
+            _writable(dst)  # staged read-only by an earlier version of this tool
         os.replace(tmp, dst)
     except OSError:
-        tmp.unlink(missing_ok=True)
+        _unlink(tmp)
         raise
 
 
@@ -633,7 +659,7 @@ def refresh_outbox(cfg: Settings, state: dict, peer_notes: dict[str, dict | None
             _copy_atomic(src, dst)
             st = src.stat()
             if st.st_size != e["size"] or st.st_mtime_ns != e["mt"] or hash_file(dst) != e["h"]:
-                dst.unlink(missing_ok=True)  # changed while it was copied: next run
+                _unlink(dst)  # changed while it was copied: next run
                 record.pop(rel, None)
                 continue
         except OSError:
@@ -645,7 +671,7 @@ def refresh_outbox(cfg: Settings, state: dict, peer_notes: dict[str, dict | None
     if root.exists():
         for rel, path in list(_outbox_files(root)):
             if rel not in wanted:
-                path.unlink(missing_ok=True)
+                _unlink(path)
         for dirpath, _dirs, _files in sorted(os.walk(root), key=lambda w: -len(w[0])):
             d = Path(dirpath)
             if d != root and d.relative_to(root).parts[0] not in OUTBOX_OWN and not any(d.iterdir()):
