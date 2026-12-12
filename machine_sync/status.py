@@ -7,6 +7,7 @@ from datetime import datetime
 from .code_sync import RepoResult
 from .data_sync import ImportResult, forgotten, peers_seen
 from .settings import FORGET_AFTER_DAYS, Settings
+from .vault_backup import status_line as vault_status_line
 
 PEER_QUIET_MIN = 30
 LOG_MAX_BYTES = 2_000_000
@@ -74,6 +75,11 @@ def render(cfg: Settings, now: datetime, results: list[RepoResult], res: ImportR
     lines += [f"  not taken: {s}" for s in res.skipped[:5]]
     if len(res.skipped) > 5:
         lines.append(f"  not taken: {len(res.skipped) - 5} more")
+    try:
+        if vault := vault_status_line(cfg, now.timestamp()):
+            lines.append(f"  {vault}")
+    except Exception:  # noqa: BLE001 - the vault's record is only shown, never needed
+        pass
     unique = list(dict.fromkeys(warnings))
     if unique:
         lines.append("Warnings")

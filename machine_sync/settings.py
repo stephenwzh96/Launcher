@@ -39,6 +39,19 @@ BACKUP_DAYS = 60  # backups of clashes and deletions (MachineSync\backup\<date>)
 CLAIM_KEEP_DAYS = 30
 FREEZE_UNTIL_HOUR = 9  # the claim-holding PC's busy repos keep their code until 09:00 the day after the claim
 
+# The vault: an offline, deduplicated, versioned backup on a removable drive (design: 2026-12-13-vault-design.md)
+VAULT_DIR = "MachineSyncVault"  # the folder at a drive's root that holds the vault
+VAULT_FORMAT = 1
+PACK_MAX_OBJECT = 8 << 20  # smaller objects go into ZIP packs; larger ones are plain files under objects/
+PACK_TARGET = 256 << 20  # a pack is sealed once it reaches about this size
+PACK_DEFLATE_SAVING = 0.10  # a pack member is deflated only when that saves at least this much
+VAULT_LOCK_STALE_H = 6  # a vault lock older than this is from a run that died (a pulled drive, a crash)
+VAULT_EVERY_H = 24  # the sync starts a backup when a vault is attached and the last one is older than this
+VAULT_RETRY_MIN = 30  # ... and no backup was started in the last this many minutes (a budget-stopped run continues)
+VAULT_BUDGET_MIN = 20  # the budget of a backup the sync starts
+VAULT_WARN_DAYS = 7  # the status warns when no backup has completed for this long
+VAULT_VERIFY_DAYS, VAULT_VERIFY_SAMPLE = 7, 2.0  # a completed backup re-reads a 2 % sample once a week
+
 
 def syncthing_folders(home: Path, localappdata: str | Path | None) -> tuple[Path, ...]:
     """Every folder this PC's Syncthing shares (from its config.xml: the desktop's home is TripSync_syncthing, the

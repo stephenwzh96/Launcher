@@ -1,4 +1,5 @@
-"""python -m machine_sync run [--allow-deletes] [--update-frozen] | status | selftest | install --machine NAME"""
+"""python -m machine_sync run [--allow-deletes] [--update-frozen] | status | selftest | install --machine NAME |
+vault init|status|backup|verify|list|restore|check-manifest"""
 from __future__ import annotations
 
 import argparse
@@ -8,7 +9,7 @@ import sys
 from .settings import MACHINES, Settings
 
 MODULES = ("settings", "gitops", "code_sync", "data_files", "data_sync", "procs", "daily", "claims", "status",
-           "selfupdate", "install", "runlock", "runner", "startcheck")
+           "selfupdate", "install", "runlock", "runner", "startcheck", "vault", "vault_backup")
 
 
 def selftest() -> int:
@@ -58,6 +59,15 @@ def _dry_run() -> None:
                 raise AssertionError(f"selftest: a new file did not reach the {m}")
             if (pcs[m].own_outbox / "Data" / "a.csv").exists():
                 raise AssertionError(f"selftest: the {m} staged a file it did not make")
+        from .vault import init_vault
+        from .vault_backup import backup
+
+        vault = init_vault(Path(tmp) / "drive")  # a temp folder as the vault's drive
+        res = backup(pcs["laptop"], vault, now=now)
+        restored = Path(tmp) / "restored"
+        if not res.snapshot or not vault.restore(vault.latest("laptop"), "Data", restored).ok \
+                or (restored / "Data" / "a.csv").read_text() != "1":
+            raise AssertionError(f"selftest: a vault backup and restore ({res.error})")
     made_from = {"t": 100.0, "m": "laptop", "vv": {"laptop": 100.0}}
     later = {"t": 50.0, "m": "desktop", "vv": {"laptop": 100.0, "desktop": 50.0}}  # made from it, on a slower clock
     if not _newer(later, made_from) or _newer(made_from, later):
@@ -89,6 +99,9 @@ def main(argv: list[str] | None = None) -> int:
     ins = sub.add_parser("install", help="install on this PC and register the task")
     ins.add_argument("--machine", required=True, choices=MACHINES)
     ins.add_argument("--no-register", action="store_true")
+    from .vault_backup import add_parser as add_vault_parser
+
+    add_vault_parser(sub)
     a = p.parse_args(argv)
     if a.cmd == "selftest":
         return selftest()
@@ -99,6 +112,10 @@ def main(argv: list[str] | None = None) -> int:
             _say(line)
         return 0
     cfg = Settings.real()
+    if a.cmd == "vault":
+        from .vault_backup import vault_main
+
+        return vault_main(a, cfg, _say)
     if a.cmd == "adopt-deletions":
         import time
         from collections import Counter

@@ -16,6 +16,7 @@ from .procs import Proc, processes
 from .selfupdate import self_update
 from .settings import LAUNCHER_REPO, Settings
 from .status import log, render, write_status
+from .vault_backup import maybe_start as maybe_start_backup
 
 def _refresh_claims(cfg: Settings, tasks: list[dict], now: datetime) -> None:
     """Who holds today's claims on GitHub, for the code freeze and the launcher's reminder."""
@@ -126,4 +127,15 @@ def _run(cfg: Settings, now: datetime, allow_deletes: bool, update_frozen: bool,
             warnings.append(skew)
     text = render(cfg, now, results, res, state, shown_notes, warnings, read_claims(cfg.sync_dir), peer_seen=alive)
     write_status(cfg, now, text)
+    _start_vault_backup(cfg, now)
     return text
+
+
+def _start_vault_backup(cfg: Settings, now: datetime) -> None:
+    """When a vault drive is attached and the last backup is old, start one as a separate process (it never holds up
+    this run or its lock). Whatever goes wrong is only logged."""
+    try:
+        if line := maybe_start_backup(cfg, now.timestamp()):
+            log(cfg, now, [line])
+    except Exception:  # noqa: BLE001 - maybe_start never raises; this guards the log write too
+        pass
