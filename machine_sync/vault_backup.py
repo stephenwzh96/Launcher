@@ -3,33 +3,39 @@ docs/superpowers/specs/2026-12-13-vault-design.md).
 
 A run lists the data set with the sync's own rules (data_files: secrets such as JPMQS.txt and .env never reach the
 drive), hashes each file with a PC-side cache keyed by (path, size, mtime_ns) so only new or changed files are read,
-stores each content the vault lacks, bundles every Git repo whose refs changed, and writes a snapshot last, only when
-the whole data set was gone through and something differs from the last snapshot. A run stopped by its time budget
-keeps the packs it sealed, so the next run continues where it stopped."""
+stores each content the vault lacks (an SQLite database as a consistent copy made with SQLite's own backup), adds to
+each Git repo's chain of bundles what is new since its last bundle, and writes a snapshot last, only when the whole
+data set was gone through and something differs from the last snapshot. A run stopped by its time budget keeps the
+packs it sealed, so the next run continues where it stopped."""
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import shutil
+import sqlite3
 import subprocess
 import sys
-import tempfile
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from .data_files import data_files
+from .data_files import data_files, is_sqlite
 from .gitops import git
-from .settings import (STABLE_S, VAULT_BUDGET_MIN, VAULT_EVERY_H, VAULT_RETRY_MIN, VAULT_VERIFY_DAYS,
-                       VAULT_VERIFY_SAMPLE, VAULT_WARN_DAYS, Settings)
+from .settings import (STABLE_S, VAULT_BUDGET_MIN, VAULT_CHAIN_MAX, VAULT_EVERY_H, VAULT_FORMAT, VAULT_FULL_DAYS,
+                       VAULT_RETRY_MIN, VAULT_VERIFY_DAYS, VAULT_VERIFY_SAMPLE, VAULT_WARN_DAYS, Settings)
 from .vault import (CHUNK, SourceChanged, Vault, VaultError, check_manifest, find_vault, human, init_vault,
                     vault_dir)
 
-HASH_CACHE = "vault_hashes.json"  # MachineSync\vault_hashes.json: path -> [size, mtime_ns, sha256]; bundles
+HASH_CACHE = "vault_hashes.json"  # MachineSync\vault_hashes.json: path -> [size, mtime_ns, sha256(, sqlite side)]
 RECORD = "vault.json"  # MachineSync\vault.json: the vault this PC last used, its last backup and verify
 CACHE_SAVE_FILES, CACHE_SAVE_S = 5000, 300  # a long first run saves the hash cache this often
+# refs never bundled: a stash can hold ignored files (.env, JPMQS.txt: `git stash -a`), filter-branch's backups keep
+# what was purged, and remote-tracking refs are GitHub's copy (and move with every fetch)
+SKIP_REFS = ("refs/stash", "refs/original/", "refs/remotes/")
 
 
 @dataclass
@@ -39,8 +45,9 @@ class BackupResult:
     new_objects: int = 0
     new_bytes: int = 0
     bundles: int = 0  # Git bundles made this run
-    unstable: int = 0  # changed in the last STABLE_S: the last snapshot's version kept
+    unstable: int = 0  # changed in the last STABLE_S, or while being copied: the last snapshot's version kept
     unreadable: list[str] = field(default_factory=list)
+    problems: list[str] = field(default_factory=list)  # damaged packs or snapshots found (quarantined, or skipped)
     complete: bool = False  # the whole data set was gone through (not stopped by the budget or an error)
     snapshot: Path | None = None  # written this run (None: stopped, or nothing changed)
     error: str | None = None
@@ -62,6 +69,8 @@ class BackupResult:
             extra.append(f"{self.unstable} being written (previous version kept)")
         if self.unreadable:
             extra.append(f"{len(self.unreadable)} unreadable")
+        if self.problems:
+            extra.append(f"{len(self.problems)} damaged parts of the vault set aside (see log.txt)")
         if self.verify:
             extra.append(self.verify)
         return f"backup: {head}; " + ", ".join(extra)
@@ -79,12 +88,32 @@ def _read_json(path: Path) -> dict:
 def _write_json(path: Path, doc: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".msync-tmp")
-    tmp.write_text(json.dumps(doc, separators=(",", ":")), encoding="utf-8")
+    with tmp.open("w", encoding="utf-8") as f:
+        f.write(json.dumps(doc, separators=(",", ":")))
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, path)
 
 
+def record_state(cfg: Settings) -> tuple[dict, str | None]:
+    """(this PC's vault record, a problem): {} and None when the PC has no vault; {} and why when the record exists
+    but cannot be read."""
+    path = cfg.sync_dir / RECORD
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}, None
+    except OSError as err:
+        return {}, f"{path} unreadable ({err.strerror or err})"
+    try:
+        doc = json.loads(text)
+    except ValueError as err:
+        return {}, f"{path} unreadable ({err})"
+    return (doc, None) if isinstance(doc, dict) else ({}, f"{path} unreadable (not a record)")
+
+
 def read_record(cfg: Settings) -> dict:
-    return _read_json(cfg.sync_dir / RECORD)
+    return record_state(cfg)[0]
 
 
 def update_record(cfg: Settings, **changes) -> dict:
@@ -135,6 +164,44 @@ def _stat(path: Path) -> os.stat_result:
         raise SourceChanged(f"cannot read ({err.strerror or err})") from err
 
 
+# ----------------------------------------------------------------- SQLite
+def sqlite_side(path: Path) -> list:
+    """The SQLite side files beside a database (its -wal or -journal: [suffix, size, mtime_ns]); with the main
+    file's size and time they tell whether the database changed, without reading it."""
+    out = []
+    for suffix in ("-wal", "-journal"):
+        try:
+            st = Path(f"{path}{suffix}").stat()
+        except OSError:
+            continue
+        out.append([suffix, st.st_size, st.st_mtime_ns])
+    return out
+
+
+def sqlite_copy(src: Path, dst: Path) -> None:
+    """A consistent copy of an SQLite database (its WAL included) made with SQLite's backup API, read-only on the
+    source. Raises SourceChanged when it cannot be made."""
+    try:
+        try:
+            conn = sqlite3.connect(src.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
+            conn.execute("select count(*) from sqlite_master").fetchone()
+        except sqlite3.Error:
+            conn = sqlite3.connect(str(src), timeout=30)  # a WAL database with no -shm yet cannot open read-only
+        try:
+            out = sqlite3.connect(str(dst))
+            try:
+                conn.backup(out)
+            finally:
+                out.close()
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError) as err:
+        raise SourceChanged(f"SQLite copy failed ({err})") from err
+    finally:
+        for suffix in ("-wal", "-shm", "-journal"):
+            Path(f"{dst}{suffix}").unlink(missing_ok=True)
+
+
 # ----------------------------------------------------------------- Git repos
 def git_repos(cfg: Settings) -> dict[str, Path]:
     """Name -> folder of every local Git repo to bundle: the sync's repos, and the Git repos directly under the plain
@@ -157,19 +224,89 @@ def git_repos(cfg: Settings) -> dict[str, Path]:
     return out
 
 
-def refs_signature(repo: Path) -> str | None:
-    """sha256 of `git show-ref --head` (every ref and what it points at); None when the repo has no refs or Git
-    fails."""
-    done = git(repo, "show-ref", "--head", timeout=120)
-    if done.returncode != 0 or not done.stdout.strip():
+def repo_refs(repo: Path) -> dict[str, str] | None:
+    """ref -> object of the refs a bundle carries (not the stash, filter-branch backups or remote-tracking refs);
+    None when Git fails."""
+    done = git(repo, "for-each-ref", "--format=%(objectname) %(refname)", timeout=120)
+    if done.returncode != 0:
         return None
-    return hashlib.sha256(done.stdout.encode()).hexdigest()
+    refs = {}
+    for line in done.stdout.splitlines():
+        obj, _, ref = line.partition(" ")
+        if ref and not ref.startswith(SKIP_REFS):
+            refs[ref] = obj
+    return refs
 
 
-def make_bundle(repo: Path, dst: Path) -> None:
-    done = git(repo, "bundle", "create", str(dst), "--all", timeout=3600)
+def refs_signature(refs: dict[str, str]) -> str:
+    return hashlib.sha256("\n".join(f"{o} {r}" for r, o in sorted(refs.items())).encode()).hexdigest()
+
+
+def common_dir(repo: Path) -> str:
+    """The Git folder a repo shares with its worktrees (Trend and Trend_v1 have one): bundles are kept per this."""
+    done = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir", timeout=60)
+    text = done.stdout.strip() if done.returncode == 0 else ""
+    return os.path.normcase(os.path.abspath(text or str(repo)))
+
+
+def _present(repo: Path, objs: list[str]) -> list[str]:
+    """The objects of `objs` this repo still has."""
+    if not objs:
+        return []
+    done = git(repo, "cat-file", "--batch-check", input="\n".join(objs) + "\n", timeout=120)
+    return [line.split()[0] for line in done.stdout.splitlines() if line and not line.endswith(" missing")]
+
+
+def _has_new(repo: Path, refs: dict[str, str], old: list[str]) -> bool:
+    """The refs reach an object the old tips do not."""
+    args = "\n".join(sorted(set(refs.values())) + (["--not"] + old if old else [])) + "\n"
+    done = git(repo, "rev-list", "--objects", "--stdin", input=args, timeout=600)
+    if done.returncode != 0:
+        raise RuntimeError(done.stderr.strip()[:300] or "git rev-list failed")
+    return bool(done.stdout.strip())
+
+
+def make_bundle(repo: Path, dst: Path, refs: list[str], not_tips: list[str] | None = None) -> None:
+    """A bundle of `refs` (all of their history, or with `not_tips` only what those lack)."""
+    args = "\n".join(refs + (["--not"] + not_tips if not_tips else [])) + "\n"
+    done = git(repo, "bundle", "create", str(dst), "--stdin", input=args, timeout=3600)
     if done.returncode != 0 or not dst.is_file():
         raise RuntimeError(done.stderr.strip()[:300] or "git bundle failed")
+
+
+def _chain_ok(entry, vault: Vault) -> bool:
+    return (isinstance(entry, dict) and isinstance(entry.get("chain"), list) and entry["chain"]
+            and isinstance(entry.get("tips"), dict) and all(vault.has(b[0]) for b in entry["chain"]))
+
+
+def restore_git(vault: Vault, entry: dict, to_dir: Path) -> None:
+    """Rebuild a repo from its chain of bundles: a new repo at to_dir, each bundle fetched in order, every ref set to
+    the snapshot's tips, and the branch HEAD named checked out."""
+    to_dir = Path(to_dir)
+    if not isinstance(entry, dict) or not entry.get("chain"):
+        raise VaultError("this snapshot holds no bundle chain for that repo (made by an older tool?)")
+    if to_dir.exists() and any(to_dir.iterdir()):
+        raise VaultError(f"{to_dir} is not empty")
+    to_dir.mkdir(parents=True, exist_ok=True)
+    git(to_dir, "init", "-q", check=True)
+    work = to_dir / ".git" / "vault-restore"
+    work.mkdir()
+    try:
+        for i, (sha, _size) in enumerate(entry["chain"]):
+            bundle = work / f"{i}.bundle"
+            vault.save_object(sha, bundle)
+            git(to_dir, "fetch", "-q", str(bundle), f"+refs/*:refs/vault-restore/{i}/*", check=True)
+        for ref, obj in sorted(entry["tips"].items()):
+            git(to_dir, "update-ref", ref, obj, check=True)
+        for ref in git(to_dir, "for-each-ref", "--format=%(refname)", "refs/vault-restore").stdout.split():
+            git(to_dir, "update-ref", "-d", ref, check=True)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    heads = sorted(r for r in entry["tips"] if r.startswith("refs/heads/"))
+    head = entry.get("head") if entry.get("head") in entry["tips"] else (heads[0] if heads else None)
+    if head:
+        git(to_dir, "symbolic-ref", "HEAD", head, check=True)
+        git(to_dir, "reset", "--hard", "-q", check=True)
 
 
 # ----------------------------------------------------------------- one run
@@ -182,26 +319,31 @@ def backup(cfg: Settings, vault: Vault, now: float | None = None, budget_s: floa
     res = BackupResult()
     try:
         vault.lock(cfg.machine, now)
-    except VaultError as err:
+    except (OSError, VaultError) as err:
         res.error = str(err)
+        try:
+            update_record(cfg, last_run=now, last_error=res.error)
+        except OSError:
+            pass
         return res
     cache = _load_cache(cfg)
     try:
         vault.clean_tmp()
-        vault.load_index()
-        prev = vault.latest(cfg.machine) or {"files": {}, "git": {}}
+        vault.load_index()  # a damaged pack is quarantined here: its objects are stored again below
+        found = vault.latest_readable(cfg.machine)  # a damaged newest snapshot: the one before it
+        prev = found[1] if found else {"files": {}, "git": {}}
         files = _backup_files(cfg, vault, now, deadline, clock, cache, prev, res)
-        gits = _backup_git(cfg, vault, deadline, clock, cache, prev, res) if files is not None else None
+        gits = _backup_git(cfg, vault, now, deadline, clock, cache, prev, res) if files is not None else None
         vault.seal()
         if files is not None and gits is not None:
             if files != prev["files"] or gits != prev["git"]:  # written last, after every object it names
-                doc = {"format": 1, "machine": cfg.machine, "vault": vault.id,
-                       "written": datetime.fromtimestamp(now).isoformat(timespec="seconds"),
+                doc = {"format": VAULT_FORMAT, "machine": cfg.machine, "vault": vault.id,
+                       "written": datetime.fromtimestamp(now).astimezone().isoformat(timespec="seconds"),
                        "files": files, "git": gits}
                 res.snapshot = vault.write_snapshot(cfg.machine, doc, now)
             res.complete, res.files = True, len(files)
         vault.save_index()
-    except (OSError, VaultError) as err:
+    except (OSError, VaultError, RuntimeError) as err:
         vault.abort()
         res.error = f"{type(err).__name__}: {err}"
     except BaseException:
@@ -211,9 +353,10 @@ def backup(cfg: Settings, vault: Vault, now: float | None = None, budget_s: floa
         raise
     if res.complete and not res.error:
         try:
-            _maybe_verify(cfg, vault, now, res)
+            _maybe_verify(cfg, vault, now, res, deadline, clock)
         except (OSError, VaultError) as err:
             res.verify = f"sample check could not run ({err})"
+    res.problems = list(vault.problems)
     _save_cache(cfg, cache)
     try:
         vault.log(f"{cfg.machine}: {res.line()}", now)
@@ -235,11 +378,12 @@ def backup(cfg: Settings, vault: Vault, now: float | None = None, budget_s: floa
 def _backup_files(cfg: Settings, vault: Vault, now: float, deadline: float | None, clock: Callable[[], float],
                   cache: dict, prev: dict, res: BackupResult) -> dict[str, list] | None:
     """path -> [sha256, size, mtime_ns] for the whole data set, with every content stored; None when the budget ran
-    out first. A file being written, or unreadable, keeps the last snapshot's entry (or is left out)."""
+    out first. A file being written, or unreadable, keeps the last snapshot's entry (or is left out). An SQLite
+    database is stored as a consistent copy (its entry's size is the copy's)."""
     known: dict = cache["files"]
     out: dict[str, list] = {}
     since_save, saved_at = 0, clock()
-    for rel, path in sorted(data_files(cfg).items()):
+    for rel, path in sorted(data_files(cfg, strict=True).items()):
         if deadline is not None and clock() > deadline:
             return None
         since_save += 1
@@ -262,12 +406,27 @@ def _backup_files(cfg: Settings, vault: Vault, now: float, deadline: float | Non
             keep_previous()
             continue
         c = known.get(rel)
-        sha = c[2] if isinstance(c, list) and len(c) == 3 and c[0] == st.st_size and c[1] == st.st_mtime_ns else None
+        sha = size = None
+        if isinstance(c, list) and len(c) in (3, 5) and c[0] == st.st_size and c[1] == st.st_mtime_ns:
+            if len(c) == 3:
+                sha, size = c[2], st.st_size
+            elif c[3] == sqlite_side(path):  # an SQLite database: unchanged only if its WAL is too
+                sha, size = c[2], c[4]
         if sha is None or not vault.has(sha):
             try:  # only the PC's side is caught here: an error writing to the drive stops the run
-                if st.st_size < vault.pack_max_object:
+                if is_sqlite(path):
+                    side = sqlite_side(path)
+                    copy = vault.tmp_dir / f"{uuid.uuid4().hex}.sqlite"
+                    sqlite_copy(path, copy)
+                    sha, size, new = vault.adopt(copy)
+                    res.hashed += 1
+                    if new:
+                        res.new_objects += 1
+                        res.new_bytes += size
+                    known[rel] = [st.st_size, st.st_mtime_ns, sha, side, size]
+                elif st.st_size < vault.pack_max_object:
                     data = _read_bytes(path)
-                    sha = hashlib.sha256(data).hexdigest()
+                    sha, size = hashlib.sha256(data).hexdigest(), len(data)
                     res.hashed += 1
                     after = _stat(path)
                     if (after.st_size, after.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
@@ -275,123 +434,175 @@ def _backup_files(cfg: Settings, vault: Vault, now: float, deadline: float | Non
                     if vault.put_bytes(sha, data):
                         res.new_objects += 1
                         res.new_bytes += len(data)
+                    known[rel] = [st.st_size, st.st_mtime_ns, sha]
                 else:
                     if sha is None:
                         sha = _hash_path(path)
                         res.hashed += 1
+                    size = st.st_size
                     if vault.put_file(sha, path):
                         res.new_objects += 1
                         res.new_bytes += st.st_size
+                    known[rel] = [st.st_size, st.st_mtime_ns, sha]
             except SourceChanged as err:
+                known.pop(rel, None)  # a stale cached sha must not be tried again next run
                 res.unstable += 1
                 res.unreadable.append(f"{rel} ({err})")
                 keep_previous()
                 continue
-            known[rel] = [st.st_size, st.st_mtime_ns, sha]
-        out[rel] = [sha, st.st_size, st.st_mtime_ns]
+        out[rel] = [sha, size, st.st_mtime_ns]
     for rel in [r for r in known if r not in out and not (cfg.home / r).exists()]:
         del known[rel]  # gone from the PC: no longer cached
     return out
 
 
-def _backup_git(cfg: Settings, vault: Vault, deadline: float | None, clock: Callable[[], float], cache: dict,
-                prev: dict, res: BackupResult) -> dict[str, list] | None:
-    """repo -> [bundle sha256, size, refs signature]; a bundle is made only when the refs changed since the last
-    one (a worktree shares its repo's refs, and so its bundle). None when the budget ran out first."""
-    made: dict[str, list] = {}  # refs signature -> entry, this run
-    out: dict[str, list] = {}
+def _backup_git(cfg: Settings, vault: Vault, now: float, deadline: float | None, clock: Callable[[], float],
+                cache: dict, prev: dict, res: BackupResult) -> dict[str, dict] | None:
+    """repo -> {"chain": [[bundle sha256, size], ...], "tips": {ref: object}, "sig", "head", "full_at"}. A new
+    bundle is made only when the refs changed: a full one when there is no chain yet, it would pass VAULT_CHAIN_MAX
+    links, or the last full one is VAULT_FULL_DAYS old; otherwise an increment holding only what the previous tips
+    lack. A repo and its worktrees (one Git folder) share one chain. None when the budget ran out first."""
+    groups: dict[str, dict] = {}
+    out: dict[str, dict] = {}
     for name, path in git_repos(cfg).items():
         if deadline is not None and clock() > deadline:
             return None
-        sig = refs_signature(path)
-        if sig is None:
-            if name in prev["git"]:
-                out[name] = prev["git"][name]
+        key = common_dir(path)
+        if key in groups:
+            out[name] = groups[key]
             continue
-        old = [e for e in (prev["git"].get(name), cache["bundles"].get(name), made.get(sig))
-               if isinstance(e, list) and len(e) == 3 and e[2] == sig and vault.has(e[0])]
-        if old:
-            out[name] = made[sig] = old[0]
+        old = prev["git"].get(name)
+        if not _chain_ok(old, vault):
+            old = cache["bundles"].get(key)
+        if not _chain_ok(old, vault):
+            old = None
+        refs = repo_refs(path)
+        if not refs:
+            if old is not None:
+                out[name] = groups[key] = old
             continue
-        with tempfile.TemporaryDirectory(prefix="msync-bundle-") as tmp:
-            bundle = Path(tmp) / "repo.bundle"
+        sig = refs_signature(refs)
+        head = git(path, "symbolic-ref", "-q", "HEAD").stdout.strip() or None
+        if old is not None and old.get("sig") == sig:
+            entry = {**old, "head": head}
+        else:
+            full = (old is None or len(old["chain"]) >= VAULT_CHAIN_MAX
+                    or now - float(old.get("full_at") or 0) > VAULT_FULL_DAYS * 86400)
             try:
-                make_bundle(path, bundle)
-            except (RuntimeError, OSError) as err:
+                if full:
+                    chain, full_at = [], now
+                    not_tips = None
+                else:
+                    chain, full_at = list(old["chain"]), float(old["full_at"])
+                    not_tips = _present(path, sorted(set(old["tips"].values())))
+                if full or _has_new(path, refs, not_tips or []):
+                    bundle = vault.tmp_dir / f"{uuid.uuid4().hex}.bundle"
+                    make_bundle(path, bundle, sorted(refs), not_tips)
+                    sha, size, new = vault.adopt(bundle)
+                    if new:
+                        res.new_objects += 1
+                        res.new_bytes += size
+                    res.bundles += 1
+                    chain.append([sha, size])
+            except RuntimeError as err:
                 res.unreadable.append(f"git {name} ({err})")
-                if name in prev["git"]:
-                    out[name] = prev["git"][name]
+                if old is not None:
+                    out[name] = groups[key] = old
                 continue
-            sha, size = _hash_path(bundle), bundle.stat().st_size
-            if vault.put_file(sha, bundle):
-                res.new_objects += 1
-                res.new_bytes += size
-            res.bundles += 1
-        out[name] = made[sig] = cache["bundles"][name] = [sha, size, sig]
+            entry = {"chain": chain, "tips": refs, "sig": sig, "head": head, "full_at": full_at}
+        out[name] = groups[key] = cache["bundles"][key] = entry
     return out
 
 
-def _maybe_verify(cfg: Settings, vault: Vault, now: float, res: BackupResult) -> None:
-    """Once a week a completed run re-reads a small sample of the vault."""
+def _maybe_verify(cfg: Settings, vault: Vault, now: float, res: BackupResult, deadline: float | None,
+                  clock: Callable[[], float]) -> None:
+    """Once a week a completed run re-reads a small sample of the vault (within what is left of its budget; a
+    damaged pack or object it finds is quarantined, so the next run stores it again)."""
     last = float(read_record(cfg).get("last_verify") or 0)
-    if now - last < VAULT_VERIFY_DAYS * 86400:
+    if now - last < VAULT_VERIFY_DAYS * 86400 or (deadline is not None and clock() > deadline):
         return
-    rep = vault.verify(sample_pct=VAULT_VERIFY_SAMPLE)
+    rep = vault.verify(sample_pct=VAULT_VERIFY_SAMPLE, deadline=deadline, clock=clock, since=last or None)
+    if rep.stopped and rep.ok:
+        res.verify = "sample check left for the next run (budget)"
+        return
     res.verify = (f"sample check: {rep.objects} objects ok" if rep.ok
                   else f"sample check FAILED: {'; '.join(rep.errors[:3])}")
     update_record(cfg, last_verify=now, last_verify_ok=rep.ok, last_verify_errors=rep.errors[:20])
 
 
 # ----------------------------------------------------------------- the sync's automatic start
+DETACHED_FLAGS = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+BREAKAWAY = 0x01000000  # CREATE_BREAKAWAY_FROM_JOB: outlive the scheduled task's job
+BELOW_NORMAL = 0x00004000  # BELOW_NORMAL_PRIORITY_CLASS
+
+
 def _spawn(cmd: list[str], cwd: str) -> None:
-    flags = 0
+    """Start the backup on its own: detached, below normal priority, out of the scheduled task's job when Windows
+    allows it (else inside it)."""
+    flags = DETACHED_FLAGS | BELOW_NORMAL if sys.platform == "win32" else 0
+    kw = dict(cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
     if sys.platform == "win32":
-        flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-                 | getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     close_fds=True, creationflags=flags)
+        try:
+            subprocess.Popen(cmd, creationflags=flags | BREAKAWAY, **kw)
+            return
+        except OSError:
+            pass  # the job does not allow breaking away
+    subprocess.Popen(cmd, creationflags=flags, **kw)
 
 
-def backup_command() -> tuple[list[str], str]:
-    """The command (and folder) that runs `vault backup` with this copy of the tool, whatever started it."""
+def backup_command() -> list[str]:
+    """The command that runs an automatic `vault backup` with this copy of the tool, whatever started it (the code
+    is found through its own folder, never through the working folder)."""
     package_parent = str(Path(__file__).resolve().parent.parent)
     code = ("import sys; sys.path.insert(0, sys.argv[1]); del sys.argv[1]; "
             "from machine_sync.__main__ import main; sys.exit(main())")
-    return ([sys.executable, "-I", "-c", code, package_parent, "vault", "backup",
-             "--budget-min", str(VAULT_BUDGET_MIN), "--quiet"], package_parent)
+    return [sys.executable, "-I", "-c", code, package_parent, "vault", "backup",
+            "--budget-min", str(VAULT_BUDGET_MIN), "--quiet", "--background"]
 
 
-def maybe_start(cfg: Settings, now: float | None = None, roots: list[Path] | None = None,
+def maybe_start(cfg: Settings, now: float | None = None,
                 spawn: Callable[[list[str], str], None] | None = None) -> str | None:
-    """At the end of a sync run: start a backup as a separate process when this PC uses a vault (it has a vault
-    record), the vault's drive is attached and free, the last complete backup is older than VAULT_EVERY_H and none
-    was started in the last VAULT_RETRY_MIN. Returns a line for the log, or None. Never raises."""
+    """At the end of a sync run, from this PC's record alone (no drive is touched in the sync run): when this PC
+    uses a vault, its last complete backup is older than VAULT_EVERY_H and none was started in the last
+    VAULT_RETRY_MIN, start `vault backup` as a separate process. That process looks for the drive and the lock and
+    simply ends when there is none or it is in use. Its working folder is MachineSync, never the tool's folder (the
+    self-update renames that). Returns a line for the log, or None. Never raises."""
     try:
         now = time.time() if now is None else now
-        rec = read_record(cfg)
+        rec, _problem = record_state(cfg)  # an unreadable record shows in the status line
         if not rec:
-            return None  # no vault set up on this PC: no drive is looked at
+            return None
         if now - float(rec.get("last_backup") or 0) < VAULT_EVERY_H * 3600:
             return None
         if now - float(rec.get("last_started") or 0) < VAULT_RETRY_MIN * 60:
             return None
-        vault = find_vault(roots, prefer_id=rec.get("id"))
-        if vault is None:
-            return None
-        if vault.lock_holder(now, cfg.machine) is not None:
-            return None
         update_record(cfg, last_started=now)
-        cmd, cwd = backup_command()
-        (spawn or _spawn)(cmd, cwd)
-        return f"vault: started a backup to {vault.path}"
+        (spawn or _spawn)(backup_command(), str(cfg.sync_dir))
+        return "vault: started a backup (it runs if the vault's drive is attached)"
     except Exception as err:  # noqa: BLE001 - the sync run must never fail or wait because of the vault
         return f"vault: could not start a backup ({type(err).__name__}: {err})"
+
+
+def _background_mode() -> None:
+    """Lower this process's CPU and disk priority (Windows background mode), best effort."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        k32.SetPriorityClass(ctypes.c_void_p(k32.GetCurrentProcess()), 0x00100000)  # PROCESS_MODE_BACKGROUND_BEGIN
+    except Exception:  # noqa: BLE001 - only a nicety
+        pass
 
 
 def status_line(cfg: Settings, now: float) -> str | None:
     """One line for the sync status: the last backup, and a warning when none completed for VAULT_WARN_DAYS. None
     on a PC with no vault."""
-    rec = read_record(cfg)
+    rec, problem = record_state(cfg)
+    if problem:
+        return f"Vault: WARNING: {problem}: automatic backups are off until a `vault backup` rewrites it"
     if not rec:
         return None
     last = float(rec.get("last_backup") or 0)
@@ -413,7 +624,7 @@ def status_line(cfg: Settings, now: float) -> str | None:
 # ----------------------------------------------------------------- the `vault` commands
 def add_parser(sub) -> None:
     v = sub.add_parser("vault", help="the offline backup on a removable drive")
-    v.add_argument("--vault", help="the vault folder or its drive (default: look on every drive)")
+    v.add_argument("--vault", help="the vault's drive or its MachineSyncVault folder (default: look on every drive)")
     vs = v.add_subparsers(dest="vcmd", required=True)
     i = vs.add_parser("init", help="make a vault on a drive")
     i.add_argument("drive")
@@ -421,8 +632,11 @@ def add_parser(sub) -> None:
     b = vs.add_parser("backup")
     b.add_argument("--budget-min", type=float, default=None)
     b.add_argument("--quiet", action="store_true")
+    b.add_argument("--background", action="store_true", help="low CPU and disk priority (the automatic start)")
     ver = vs.add_parser("verify")
     ver.add_argument("--sample", type=float, default=None, help="check only this percentage of the objects")
+    ver.add_argument("--repair", action="store_true", help="set damaged packs and objects aside (as .bad) so the "
+                                                           "next backup stores their content again")
     ls = vs.add_parser("list")
     ls.add_argument("snapshot", nargs="?")
     ls.add_argument("--prefix", default="")
@@ -430,16 +644,23 @@ def add_parser(sub) -> None:
     r.add_argument("prefix")
     r.add_argument("--to", required=True)
     r.add_argument("--snapshot")
-    r.add_argument("--overwrite", action="store_true", help="replace files there with other content")
+    r.add_argument("--overwrite", action="store_true",
+                   help="replace files there with other content (their current content is stored in the vault first)")
+    g = vs.add_parser("restore-git", help="rebuild a Git repo from its bundles")
+    g.add_argument("repo")
+    g.add_argument("--to", required=True)
+    g.add_argument("--snapshot")
     m = vs.add_parser("check-manifest")
     m.add_argument("manifest")
-    m.add_argument("--prefix", required=True)
+    m.add_argument("--prefix", default="")
     m.add_argument("--snapshot")
+    m.add_argument("--content-only", action="store_true",
+                   help="each sha256 need only be somewhere in the vault, whatever the path or snapshot")
 
 
 def _open(cfg: Settings, where: str | None, roots: list[Path] | None) -> Vault:
     if where:
-        found = vault_dir(Path(where))
+        found = vault_dir(where)
         if found is None:
             raise VaultError(f"no vault at {where}")
         return Vault(found)
@@ -453,14 +674,20 @@ def vault_main(a, cfg: Settings, say: Callable[[str], None], roots: list[Path] |
     """Run one `vault` command (argparse namespace `a`); the exit code."""
     try:
         if a.vcmd == "init":
-            drive = a.drive if not a.drive.endswith(":") else a.drive + "\\"
-            vault = init_vault(Path(drive))
-            update_record(cfg, id=vault.id, set_up=time.time())
+            vault = init_vault(a.drive)
+            _write_json(cfg.sync_dir / RECORD, {"id": vault.id, "set_up": time.time()})  # a new vault: a new record
             say(f"made the vault {vault.path} (id {vault.id})")
             return 0
         if a.vcmd == "status":
             return _status(cfg, a, say, roots)
-        vault = _open(cfg, a.vault, roots)
+        if a.vcmd == "backup" and a.background:
+            _background_mode()
+        try:
+            vault = _open(cfg, a.vault, roots)
+        except VaultError as err:
+            if a.vcmd == "backup":
+                update_record(cfg, last_run=time.time(), last_error=str(err))
+            raise
         if a.vcmd == "backup":
             budget = a.budget_min * 60 if a.budget_min else None
             res = backup(cfg, vault, budget_s=budget)
@@ -468,11 +695,17 @@ def vault_main(a, cfg: Settings, say: Callable[[str], None], roots: list[Path] |
                 say(res.line())
             return 0 if not res.error else 1
         if a.vcmd == "verify":
-            rep = vault.verify(sample_pct=a.sample)
+            if a.repair:
+                with vault.holding_lock(cfg.machine):
+                    rep = vault.verify(sample_pct=a.sample)
+            else:
+                rep = vault.verify(sample_pct=a.sample)
             say(f"checked {rep.packs} packs, {rep.objects:,} objects ({human(rep.bytes)}), {rep.snapshots} snapshots: "
                 + ("all good" if rep.ok else f"{len(rep.errors)} problems"))
             for e in rep.errors[:50]:
                 say(f"  {e}")
+            for q in rep.quarantined:
+                say(f"  set aside: {q} (the next backup stores its content again)")
             if a.sample is None or not rep.ok:
                 update_record(cfg, last_verify=time.time(), last_verify_ok=rep.ok, last_verify_errors=rep.errors[:20])
             return 0 if rep.ok else 1
@@ -484,21 +717,37 @@ def vault_main(a, cfg: Settings, say: Callable[[str], None], roots: list[Path] |
             for rel, (sha, size, _mt) in sorted(doc["files"].items()):
                 if not prefix or rel == prefix or rel.startswith(prefix + "/"):
                     say(f"  {sha[:12]} {size:>12,} {rel}")
-            for name, (sha, size, _sig) in sorted(doc["git"].items()):
-                say(f"  {sha[:12]} {size:>12,} git {name}")
+            for name, entry in sorted(doc["git"].items()):
+                if isinstance(entry, dict):
+                    size = sum(b[1] for b in entry.get("chain") or [])
+                    say(f"  {'git':<12} {size:>12,} {name} ({len(entry.get('chain') or [])} bundles)")
             return 0
         if a.vcmd == "restore":
             doc = vault.read_snapshot(vault.find_snapshot(a.snapshot, cfg.machine))
-            rep = vault.restore(doc, a.prefix, Path(a.to), overwrite=a.overwrite)
-            say(f"restored {len(rep.written)} files to {a.to}; {len(rep.same)} already there; "
-                f"{len(rep.kept)} there with other content, kept (--overwrite replaces them); "
-                f"{len(rep.refused)} refused")
+            rep = vault.restore(doc, a.prefix, Path(a.to), overwrite=a.overwrite, machine=cfg.machine)
+            say(f"restored {len(rep.written)} files to {a.to} ({len(rep.saved)} replaced, their old content stored "
+                f"in the vault first); {len(rep.same)} already there; {len(rep.kept)} there with other content, kept "
+                f"(--overwrite replaces them); {len(rep.refused)} refused")
             for line in rep.refused[:50]:
                 say(f"  refused: {line}")
             return 0 if rep.ok else 1
-        if a.vcmd == "check-manifest":
+        if a.vcmd == "restore-git":
             doc = vault.read_snapshot(vault.find_snapshot(a.snapshot, cfg.machine))
-            rep = check_manifest(doc, Path(a.manifest), a.prefix)
+            entry = doc["git"].get(a.repo.replace("\\", "/"))
+            if entry is None:
+                raise VaultError(f"no repo {a.repo!r} in that snapshot (it has: {', '.join(sorted(doc['git']))})")
+            try:
+                restore_git(vault, entry, Path(a.to))
+            except RuntimeError as err:
+                raise VaultError(f"restore-git failed: {err}") from err
+            say(f"rebuilt {a.repo} at {a.to} from {len(entry['chain'])} bundles ({len(entry['tips'])} refs)")
+            return 0
+        if a.vcmd == "check-manifest":
+            if a.content_only:
+                rep = check_manifest({"files": {}}, Path(a.manifest), a.prefix, vault=vault)
+            else:
+                doc = vault.read_snapshot(vault.find_snapshot(a.snapshot, cfg.machine))
+                rep = check_manifest(doc, Path(a.manifest), a.prefix)
             say(f"{len(rep.match)} match, {len(rep.missing)} missing, {len(rep.mismatch)} different")
             for rel in rep.missing[:50]:
                 say(f"  missing: {rel}")
@@ -506,7 +755,8 @@ def vault_main(a, cfg: Settings, say: Callable[[str], None], roots: list[Path] |
                 say(f"  different: {rel}")
             return 0 if rep.ok else 1
     except VaultError as err:
-        say(f"vault: {err}")
+        if not (a.vcmd == "backup" and getattr(a, "quiet", False)):
+            say(f"vault: {err}")
         return 1
     raise ValueError(a.vcmd)
 
@@ -520,11 +770,13 @@ def _status(cfg: Settings, a, say: Callable[[str], None], roots: list[Path] | No
         say(f"vault: {err}")
         return 1
     u = vault.usage()
-    say(f"vault {vault.path} (id {vault.id})")
+    say(f"vault {vault.path} (id {vault.id}), {human(u['free'])} free")
     say(f"  {u['packs']} packs ({human(u['pack_bytes'])}, {u['packed_objects']:,} objects); "
         f"{u['large_objects']:,} large objects ({human(u['large_bytes'])})")
     for machine, (n, last) in sorted(u["snapshots"].items()):
         say(f"  {machine}: {n} snapshots, latest {last}")
+    if u["bad"]:
+        say(f"  set aside as damaged: {', '.join(u['bad'][:10])}")
     rec = read_record(cfg)
     if rec.get("last_verify"):
         say(f"  last verify {datetime.fromtimestamp(float(rec['last_verify'])):%d %b %H:%M}: "

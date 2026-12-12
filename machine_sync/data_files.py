@@ -82,15 +82,21 @@ def _in_pg_folder(path: Path, stop: Path) -> bool:
     return False
 
 
-def data_files(cfg: Settings) -> dict[str, Path]:
-    """Relative POSIX path (from home) -> absolute path, for every data file on this PC."""
+def data_files(cfg: Settings, strict: bool = False) -> dict[str, Path]:
+    """Relative POSIX path (from home) -> absolute path, for every data file on this PC. `strict` (the vault): a
+    repo whose files Git cannot list raises RuntimeError, rather than leaving its data out."""
     found: dict[str, Path] = {}
     for repo in cfg.repos:
         root = cfg.repo_path(repo)
         if not (root / ".git").exists():
             continue
-        tracked = set(git(root, "ls-files", "-z").stdout.split("\0"))
-        listing = git(root, "ls-files", "-z", "-o", "-i", "--exclude-standard", "--directory").stdout
+        done_tracked = git(root, "ls-files", "-z")
+        done_listing = git(root, "ls-files", "-z", "-o", "-i", "--exclude-standard", "--directory")
+        if strict and (done_tracked.returncode or done_listing.returncode):
+            raise RuntimeError(f"{repo}: git could not list its files "
+                               f"({(done_tracked.stderr or done_listing.stderr).strip()[:200]})")
+        tracked = set(done_tracked.stdout.split("\0"))
+        listing = done_listing.stdout
         for entry in filter(None, listing.split("\0")):
             if entry.endswith("/"):
                 name = entry.rstrip("/").split("/")[-1]

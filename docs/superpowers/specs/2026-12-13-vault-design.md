@@ -32,21 +32,38 @@ It is not a second sync: it never writes into the PC's folders except on an expl
   be stored or deflated: deflated when that saves at least 10 % (CSV, HTML, JSON), stored otherwise (PDF, parquet,
   xlsx, zip). Member name = the object's sha256.
 - **Large objects as plain files** (`objects/<sha[:2]>/<sha>`), stored as is.
-- **Snapshots** are gzipped JSON (`snapshots/<machine>/<YYYY-MM-DDTHHMMSS>.json.gz`): path -> [sha256, size,
-  mtime_ns] for every file, plus `git/<repo>` entries pointing at bundle objects. A snapshot is written only when
-  something changed since the last one, and last, after every object it names is safely in the vault.
-- **Git history as bundles**: `git bundle create --all` per repo when its refs changed since the last bundle; the
-  bundle is stored as an object like any file. `git clone <bundle>` restores a repo.
+- **Snapshots** are gzipped JSON (`snapshots/<machine>/<YYYY-MM-DDTHHMMSSZ>.json.gz`, the name in **UTC** so the
+  newest sorts last wherever the PC travels; names without the Z, from the first build, are read as local time):
+  path -> [sha256, size, mtime_ns] for every file, plus a `git` section per repo (its bundle chain, see below). A
+  snapshot is written only when something changed since the last one, and last, after every object it names is
+  safely in the vault. A full listing is 5-8 MB gzipped (~97k files): daily per PC, a few GB a year.
+- **Git history as bundle chains** (review I-6, 13 Dec): per Git folder (a repo and its worktrees, e.g. Trend and
+  Trend_v1, share one chain), a bundle is made only when its refs changed: the first one full, each later one an
+  increment holding only what the previous tips lack (`git bundle create ... --not <previous tips>`); a new full
+  bundle after 30 links or 30 days. The snapshot records the chain ([sha256, size] in order), the refs' tips, the
+  checked-out branch and when the chain's full bundle was made. Bundled refs exclude `refs/stash` (a `git stash -a`
+  holds ignored files such as .env and JPMQS.txt), `refs/original/*` (filter-branch's copies of purged history) and
+  `refs/remotes/*` (GitHub's copy, moved by every fetch); the refs signature that decides "changed" uses the same
+  filter, so a stash or a fetch alone makes no bundle. Bundles are staged in the vault's own `tmp\` folder, never on
+  C:. `vault restore-git REPO --to DIR` rebuilds the repo (fetch each bundle in order, set every ref to its tip,
+  check out the branch). Uncommitted files in a repo that are neither ignored nor committed are in neither the data
+  set nor the bundles (by design: the data set is the ignored files).
+- **SQLite databases** (by their header, e.g. Curve's sfrcurve.db with a live WAL) are stored as a consistent copy
+  made with SQLite's own backup API (read-only on the source) into the vault's `tmp\`; the copy is what is stored.
+  The hash cache also keys on the -wal/-journal file's size and time, so a database whose WAL alone changed is copied
+  again. If the copy fails, the previous snapshot's entry is kept.
 
 ## Layout on the drive
 
 ```
 D:\MachineSyncVault\
-  VAULT.json            vault id, format version, created; identifies the drive whatever its letter
-  README.txt            what this is and how to restore by hand (unzip, git clone a bundle)
-  packs\<id>.zip        sealed packs only (written as <id>.zip.tmp, renamed when complete)
+  VAULT.json            vault id, format version, created, and the marker "kind": "machine_sync_vault"
+  README.txt            what this is and how to restore by hand (unzip, fetch a bundle chain)
+  packs\<id>.zip        sealed packs only (written as <id>.zip.tmp, renamed when complete, then read back)
   objects\ab\<sha256>   large objects
-  snapshots\<machine>\<stamp>.json.gz
+  *.bad                 a pack or object found damaged: set aside (kept, never deleted, never used)
+  tmp\                  a run's work files (staged bundles, SQLite copies); emptied by the next run
+  snapshots\<machine>\<UTC stamp>Z.json.gz
   index\packs.json      cache: sha256 -> pack id (rebuilt from the ZIPs' central directories if missing or stale)
   lock                  one writer at a time (machine, pid, started); stale after 6 h
   log.txt               one line per run
@@ -54,7 +71,9 @@ D:\MachineSyncVault\
 
 ## Finding the vault
 
-Any drive letter whose root holds `MachineSyncVault\VAULT.json`. A PC remembers the vault id it last used
+Any drive letter whose root holds `MachineSyncVault\VAULT.json` with the vault marker. Only a folder named
+MachineSyncVault is ever a vault (a stray VAULT.json at a drive's root is ignored), and nothing outside it is ever
+written or deleted. A PC remembers the vault id it last used
 (`MachineSync\vault.json`: id, last backup, last verify); a different vault id on the drive is a different vault
 (fine: each is complete on its own).
 
@@ -66,9 +85,12 @@ Any drive letter whose root holds `MachineSyncVault\VAULT.json`. A PC remembers 
 3. Full sha256 per file, using a PC-side cache keyed by (path, size, mtime_ns) (`MachineSync\vault_hashes.json`), so
    only new or changed files are read.
 4. For each sha not in the vault: read, write to the open pack (or to `objects/` if large), checking the bytes
-   written hash to the sha. Seal the pack (close, flush, fsync, rename) at `PACK_TARGET` and at the end of the run.
-5. Bundle each repo whose `git show-ref` changed since its last bundle (repos: the sync's repo list plus Git repos
-   found directly under the plain roots, e.g. MarcoSynegy/fxmgt).
+   written hash to the sha. Seal the pack (close, flush, fsync, rename) at `PACK_TARGET` and at the end of the run,
+   then **read every member back against its sha256** before its objects count; a pack that fails is set aside as
+   `.bad` and the run stops, so the next run stores those objects again. A cached sha that no longer matches the
+   file drops out of the hash cache. A repo whose files Git cannot list stops the run (no snapshot missing it).
+5. Extend each repo's bundle chain when its refs changed (repos: the sync's repo list plus Git repos found directly
+   under the plain roots, e.g. MarcoSynegy/fxmgt).
 6. Write the snapshot if anything differs from the last one. Release the lock, append to `log.txt`, update
    `MachineSync\vault.json`.
 
@@ -79,31 +101,51 @@ run that finished the whole data set, so a snapshot is always complete.
 **Robustness on a removable exFAT drive** (no journal): nothing is visible until renamed into place; every pack and
 object is fsynced before its rename; a `.tmp` left by a pulled drive is deleted by the next run; the index cache is
 derived data and is rebuilt when it disagrees with the packs on disk. A read or write error on the drive stops the
-run (no partial snapshot) and is reported, never retried in a loop.
+run (no partial snapshot) and is reported, never retried in a loop. **Self-repair** (review I-2/I-3): a pack that
+cannot be opened is renamed `<id>.zip.bad` and its objects count as missing, so the run stores them again from the
+PC; a damaged newest snapshot is skipped for the one before it; both are logged in `log.txt` and the run line. A
+verify that holds the lock (`vault verify --repair`, the weekly sample) sets damaged packs and objects aside the same
+way. A run stops cleanly when the drive would be left with under 1 GB free. The lock is an exclusive create; a lock
+held by a live process of this PC never expires, one from another PC after 6 h.
 
 ## Automatic runs
 
-The sync run (every 5 min) checks, at its end, whether a vault drive is attached and the last backup is older than
-`VAULT_EVERY_H` (24 h). If so it starts the backup as a **separate detached process** (`vault backup --budget-min
-20 --quiet`), so the sync's cadence and lock are never held up by a slow drive. No new scheduled task. The status
+The sync run (every 5 min) checks, at its end and from this PC's record alone (it touches no drive), whether this
+PC uses a vault, the last complete backup is older than `VAULT_EVERY_H` (24 h) and none was started in the last
+30 min. If so it starts the backup as a **separate detached process** (`vault backup --budget-min 20 --quiet
+--background`), so the sync's cadence and lock are never held up by a slow drive; that process finds the drive and
+the lock itself and ends when there is none or it is in use. It is detached, in its own process group, out of the
+scheduled task's job when Windows allows it (so it outlives the task), below normal priority, in Windows' background
+(low I/O) mode, with MachineSync as its working folder (never the tool's folder, which the self-update renames). The
+vault's modules are imported lazily by the run and the status, so a fault in them cannot break a sync run. The
+weekly 2 % sample check runs within the run's budget. No new scheduled task. The status
 text gets one line: last backup (when, files, new content), and a warning when no backup has happened for
-`VAULT_WARN_DAYS` (7).
+`VAULT_WARN_DAYS` (7), or when `MachineSync\vault.json` exists but cannot be read (automatic runs are then off).
 
 ## Other commands
 
-- `vault init D:` — create `D:\MachineSyncVault` (refuses if one exists).
+- `vault init D:` — create `D:\MachineSyncVault` (refuses if one exists; completes an init that stopped before
+  VAULT.json was written) and starts a new record on this PC.
 - `vault status` — drive, size used, objects, packs, snapshots per machine, last backup and verify.
-- `vault verify [--sample PCT]` — read every pack and object back and check sha256 (and that every snapshot's
-  objects exist). Default full; the automatic run does a 2 % sample once a week.
+- `vault verify [--sample PCT] [--repair]` — read every pack and object back and check sha256 (and that every
+  snapshot's objects exist). Default full; the automatic run does a 2 % sample once a week (snapshots: each PC's
+  newest and those since the last check). `--repair` sets damaged parts aside for the next backup to store again.
 - `vault list [SNAPSHOT] [--prefix P]` — paths in a snapshot (default latest of this PC).
-- `vault restore PREFIX --to DIR [--snapshot S]` — write files under PREFIX from a snapshot into DIR (never into the
-  live folders unless DIR is given as one), each checked against its sha256.
-- `vault check-manifest MANIFEST.csv --prefix P` — compare a manifest's (path, sha256) rows with the latest
-  snapshot (D15: fxmgt/docs/theme1/benchmark_evidence/MANIFEST.csv).
+- `vault restore PREFIX --to DIR [--snapshot S] [--overwrite]` — write files under PREFIX from a snapshot into
+  DIR (never into the live folders unless DIR is given as one), each checked against its sha256 and written under a
+  `.msync-tmp` name (one the sync skips) until complete. A file there with other content is kept; with `--overwrite`
+  its current content is first stored in the vault (logged in log.txt) and it is replaced only if that worked.
+- `vault restore-git REPO --to DIR [--snapshot S]` — rebuild a repo from its bundle chain.
+- `vault check-manifest MANIFEST.csv --prefix P [--content-only]` — compare a manifest's (path, sha256) rows with the
+  latest snapshot (paths case-insensitive on Windows), or with `--content-only` check only that each sha256 is
+  somewhere in the vault (D15: fxmgt/docs/theme1/benchmark_evidence/MANIFEST.csv, whose files may leave C:).
 
 ## Retention
 
-Append-only: objects and snapshots are never deleted by a backup run. At the current size the drive holds decades.
+Append-only: objects and snapshots are never deleted by a backup run. Expected growth (review I-6, N-14): the
+changed data itself, plus Git increments (a month's commits; a full bundle per repo per month, Trend ~175 MB, so
+~2-3 GB a year for all repos), plus snapshots (a few GB a year for three PCs). On 1 TB that is many years, not the
+"decades" first claimed; `vault status` shows the free space.
 A `vault prune` (thin old snapshots, then drop unreferenced objects by rewriting packs) can be added when needed; it is
 deliberately not part of v1.
 

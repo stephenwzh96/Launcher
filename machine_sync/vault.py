@@ -2,10 +2,13 @@
 creating it, its one-writer lock, content-addressed objects (small ones in sealed ZIP packs, large ones as plain
 files), the pack index cache, dated snapshots, and reading back: verify, restore, check a manifest.
 
-Nothing a run writes is visible until it is complete: a pack, an object or a snapshot is written as `<name>.tmp`,
-flushed to the drive, then renamed into place. A `.tmp` left by a pulled drive is deleted by the next run. The index
-(sha256 -> pack) is a cache derived from the packs' own ZIP directories and is rebuilt whenever it disagrees with them.
-Standard library only."""
+Only a folder named MachineSyncVault whose VAULT.json carries the vault marker is ever a vault, and nothing outside
+that folder is written. Nothing a run writes is visible until it is complete: a pack, an object or a snapshot is
+written as `<name>.tmp`, flushed to the drive, then renamed into place; a sealed pack is read back and checked before
+it counts. A `.tmp` left by a pulled drive is deleted by the next run. A pack or object that turns out unreadable is
+renamed `<name>.bad` (kept, never deleted) and its contents count as missing, so the next run stores them again from
+the PC. The index (sha256 -> pack) is a cache derived from the packs' own ZIP directories, rebuilt whenever it
+disagrees with them. Standard library only."""
 from __future__ import annotations
 
 import csv
@@ -15,47 +18,56 @@ import io
 import json
 import os
 import random
+import shutil
 import socket
 import sys
 import time
 import uuid
 import zipfile
 import zlib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
-from .runlock import pid_alive
-from .settings import (PACK_DEFLATE_SAVING, PACK_MAX_OBJECT, PACK_TARGET, VAULT_DIR, VAULT_FORMAT,
-                       VAULT_LOCK_STALE_H)
+from .runlock import _created, pid_alive
+from .settings import (PACK_DEFLATE_SAVING, PACK_MAX_OBJECT, PACK_TARGET, VAULT_DIR, VAULT_FORMAT, VAULT_KIND,
+                       VAULT_LOCK_STALE_H, VAULT_MIN_FREE)
 
 TMP = ".tmp"
+BAD = ".bad"
+RESTORE_TMP = ".msync-tmp"  # a restore's partial file: one the sync's data rules already skip
 CHUNK = 1 << 20
 ZIP_TIME = (1980, 1, 1, 0, 0, 0)  # members carry no date: an object is its content, not when it was packed
 LOCK_GRACE_S = 60  # a lock file this young whose content cannot be read is still being written
 README = """MachineSync vault: an offline backup of the PCs' data files and Git history (written by machine_sync).
 
 Layout
-  VAULT.json                 this vault's id and format
+  VAULT.json                 this vault's id, format and marker
   packs/<id>.zip             small files, one ZIP member per distinct content, named by its sha256
   objects/<ab>/<sha256>      large files, stored as they are
-  snapshots/<pc>/<when>.json.gz   one per backup run: path -> [sha256, size, mtime_ns], and git -> bundle
+  snapshots/<pc>/<when>Z.json.gz   one per backup run (UTC time): path -> [sha256, size, mtime_ns], and per Git
+                             repo its chain of bundles and its refs
   index/packs.json           a cache (sha256 -> pack); safe to delete, it is rebuilt from the packs
+  *.bad                      a pack or object found damaged: kept, never used; its contents were stored again
+  tmp/                       work files of a run (deleted by the next run)
   lock, log.txt              the one-writer lock and one line per run
 
 Restoring without the tool
   1. Open the snapshot (gzip, then JSON) and find the file's sha256.
   2. Unzip that member from whichever pack holds it (any unzip tool), or copy objects/<first two>/<sha256>.
-  3. Rename it to the file's name. A Git repo's history is a bundle: save its object as repo.bundle, then
-     `git clone repo.bundle repo`.
-With the tool: python -m machine_sync vault restore <path prefix> --to <folder>.
+  3. Rename it to the file's name.
+  A Git repo's history is a chain of bundles (the first one full, the rest increments): `git init repo`, then for
+  each bundle in order `git -C repo fetch <bundle> "+refs/*:refs/restore/N/*"`, then point each ref of the
+  snapshot's "tips" at its object with `git update-ref`.
+With the tool: python -m machine_sync vault restore <path prefix> --to <folder>
+               python -m machine_sync vault restore-git <repo> --to <folder>
 """
 
 
 class VaultError(Exception):
-    """A problem with the vault itself (missing, unreadable, locked, a drive error): the run stops."""
+    """A problem with the vault itself (missing, unreadable, locked, full, a drive error): the run stops."""
 
 
 class VaultLocked(VaultError):
@@ -63,11 +75,32 @@ class VaultLocked(VaultError):
 
 
 class SourceChanged(Exception):
-    """The PC's file changed while it was being copied: left for the next run."""
+    """The PC's file changed, or could not be read, while it was being copied: left for the next run."""
 
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def utc_stamp(now: float) -> str:
+    return datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
+
+
+def stamp_time(name: str) -> tuple[float, int, str]:
+    """Sort key of a snapshot name: its time (UTC names end in Z; older names are local time), then its -N suffix."""
+    base = name.removesuffix(".json.gz")
+    n = 1
+    if "-" in base[17:]:
+        base, _, tail = base.rpartition("-")
+        n = int(tail) if tail.isdigit() else 1
+    try:
+        if base.endswith("Z"):
+            when = datetime.strptime(base, "%Y-%m-%dT%H%M%SZ").replace(tzinfo=timezone.utc).timestamp()
+        else:
+            when = datetime.strptime(base, "%Y-%m-%dT%H%M%S").timestamp()  # local time, as the first version wrote
+    except ValueError:
+        when = 0.0
+    return when, n, name
 
 
 # ----------------------------------------------------------------- finding and making a vault
@@ -90,10 +123,22 @@ def drive_roots() -> list[Path]:
     return roots
 
 
-def vault_dir(path: Path) -> Path | None:
-    """The vault folder for `path`: the folder itself when it holds VAULT.json, else its MachineSyncVault folder."""
-    path = Path(path)
-    for cand in (path, path / VAULT_DIR):
+def _is_vault_name(path: Path) -> bool:
+    return path.name.lower() == VAULT_DIR.lower()
+
+
+def _drive_text(path: Path | str) -> Path:
+    text = str(path)
+    if len(text) == 2 and text[1] == ":":
+        text += "\\"  # "D:" alone means the current folder on D:, not its root
+    return Path(text)
+
+
+def vault_dir(path: Path | str) -> Path | None:
+    """The vault folder for `path` (a drive, or the vault folder itself): always a folder named MachineSyncVault
+    holding VAULT.json, never the drive's root."""
+    path = _drive_text(path)
+    for cand in ((path,) if _is_vault_name(path) else ()) + (path / VAULT_DIR,):
         try:
             if (cand / "VAULT.json").is_file():
                 return cand
@@ -103,34 +148,40 @@ def vault_dir(path: Path) -> Path | None:
 
 
 def find_vault(roots: list[Path] | None = None, prefer_id: str | None = None, **kw) -> Vault | None:
-    """The vault on one of `roots` (default: every drive), the one with id `prefer_id` first. An unreadable vault
-    is skipped."""
+    """The vault on one of `roots` (default: every drive), the one with id `prefer_id` first. Only
+    <root>\\MachineSyncVault is looked at; an unreadable vault, or one without the marker, is skipped."""
     found = []
     for root in drive_roots() if roots is None else roots:
-        where = vault_dir(root)
-        if where is None:
-            continue
+        where = Path(root) / VAULT_DIR
         try:
+            if not (where / "VAULT.json").is_file():
+                continue
             found.append(Vault(where, **kw))
-        except VaultError:
+        except (OSError, VaultError):
             continue
     found.sort(key=lambda v: v.id != prefer_id)
     return found[0] if found else None
 
 
-def init_vault(root: Path, now: float | None = None, **kw) -> Vault:
-    """Make <root>\\MachineSyncVault (refuses if a vault is already there)."""
-    where = Path(root) / VAULT_DIR
-    if where.exists():
-        raise VaultError(f"{where} already exists")
-    where.mkdir(parents=True)
-    for sub in ("packs", "objects", "snapshots", "index"):
-        (where / sub).mkdir()
-    meta = {"id": uuid.uuid4().hex, "format": VAULT_FORMAT,
-            "created": datetime.fromtimestamp(now or time.time()).isoformat(timespec="seconds")}
-    _write_atomic(where / "VAULT.json", json.dumps(meta, indent=1).encode())
+def init_vault(root: Path | str, now: float | None = None, **kw) -> Vault:
+    """Make <root>\\MachineSyncVault (refuses if a vault is already there; completes one whose making stopped
+    before VAULT.json was written)."""
+    where = _drive_text(root) / VAULT_DIR
+    if (where / "VAULT.json").exists():
+        raise VaultError(f"{where} already holds a vault")
+    where.mkdir(parents=True, exist_ok=True)
+    for sub in ("packs", "objects", "snapshots", "index", "tmp"):
+        (where / sub).mkdir(exist_ok=True)
+    meta = {"id": uuid.uuid4().hex, "format": VAULT_FORMAT, "kind": VAULT_KIND,
+            "created": datetime.fromtimestamp(now or time.time(), timezone.utc).isoformat(timespec="seconds")}
     _write_atomic(where / "README.txt", README.replace("\n", "\r\n").encode())
+    _write_atomic(where / "VAULT.json", json.dumps(meta, indent=1).encode())  # last: it makes the folder a vault
     return Vault(where, **kw)
+
+
+def _fsync_path(path: Path) -> None:
+    with path.open("rb+") as f:
+        os.fsync(f.fileno())
 
 
 def _write_atomic(path: Path, data: bytes) -> None:
@@ -156,6 +207,8 @@ class VerifyReport:
     bytes: int = 0
     snapshots: int = 0
     errors: list[str] = field(default_factory=list)
+    quarantined: list[str] = field(default_factory=list)
+    stopped: bool = False  # the time budget ran out before the end
 
     @property
     def ok(self) -> bool:
@@ -167,7 +220,8 @@ class RestoreReport:
     written: list[str] = field(default_factory=list)
     same: list[str] = field(default_factory=list)  # already there with the right content
     kept: list[str] = field(default_factory=list)  # there with other content and not replaced (no overwrite)
-    refused: list[str] = field(default_factory=list)  # the vault's copy did not match its sha256: not written
+    saved: list[str] = field(default_factory=list)  # replaced, after their live content was stored in the vault
+    refused: list[str] = field(default_factory=list)  # not written: the vault's copy is bad, or the place is not
 
     @property
     def ok(self) -> bool:
@@ -177,7 +231,7 @@ class RestoreReport:
 @dataclass
 class ManifestReport:
     match: list[str] = field(default_factory=list)
-    missing: list[str] = field(default_factory=list)  # not in the snapshot
+    missing: list[str] = field(default_factory=list)  # not in the snapshot (content-only: not in the vault)
     mismatch: list[str] = field(default_factory=list)  # in the snapshot with other content
 
     @property
@@ -236,20 +290,52 @@ def _deflate_helps(data: bytes) -> bool:
     return len(zlib.compress(sample, 6)) <= len(sample) * (1 - PACK_DEFLATE_SAVING)
 
 
+def _member_problems(path: Path, shas: list[str] | None = None,
+                     chosen: Callable[[], bool] = lambda: True) -> tuple[list[str], int, int]:
+    """(problems, members checked, bytes) of a pack: each member read back (CRC) and hashed against its name."""
+    problems, checked, nbytes = [], 0, 0
+    try:
+        with zipfile.ZipFile(path) as zf:
+            for sha in shas if shas is not None else zf.namelist():
+                if not chosen():
+                    continue
+                try:
+                    h = hashlib.sha256()
+                    with zf.open(sha) as f:
+                        for chunk in iter(lambda: f.read(CHUNK), b""):
+                            h.update(chunk)
+                            nbytes += len(chunk)
+                except (OSError, KeyError, zipfile.BadZipFile, zlib.error, EOFError) as err:
+                    problems.append(f"{sha[:12]} unreadable ({err})")
+                    continue
+                checked += 1
+                if h.hexdigest() != sha:
+                    problems.append(f"{sha[:12]} does not match its sha256")
+    except (OSError, zipfile.BadZipFile) as err:
+        problems.append(f"unreadable ({err})")
+    return problems, checked, nbytes
+
+
 # ----------------------------------------------------------------- the store
 class Vault:
-    def __init__(self, path: Path, pack_max_object: int = PACK_MAX_OBJECT, pack_target: int = PACK_TARGET) -> None:
+    def __init__(self, path: Path, pack_max_object: int = PACK_MAX_OBJECT, pack_target: int = PACK_TARGET,
+                 min_free: int = VAULT_MIN_FREE) -> None:
         self.path = Path(path)
+        if not _is_vault_name(self.path):
+            raise VaultError(f"{self.path}: a vault is always a folder named {VAULT_DIR}")
         try:
             self.meta = json.loads((self.path / "VAULT.json").read_text(encoding="utf-8"))
             self.id = str(self.meta["id"])
         except (OSError, ValueError, KeyError, TypeError) as err:
             raise VaultError(f"{self.path}: VAULT.json unreadable ({err})") from err
+        if self.meta.get("kind") != VAULT_KIND:
+            raise VaultError(f"{self.path}: VAULT.json is not a MachineSync vault's")
         if int(self.meta.get("format") or 0) > VAULT_FORMAT:
             raise VaultError(f"{self.path}: written by a newer tool (format {self.meta.get('format')})")
-        self.pack_max_object, self.pack_target = pack_max_object, pack_target
+        self.pack_max_object, self.pack_target, self.min_free = pack_max_object, pack_target, min_free
         self.packed: dict[str, str] = {}  # sha256 -> pack id
         self.large: set[str] = set()
+        self.problems: list[str] = []  # damaged packs or snapshots met (and, with the lock held, quarantined)
         self._index_packs: dict[str, dict] = {}
         self._index_loaded = False
         self._index_dirty = False
@@ -264,49 +350,65 @@ class Vault:
     def lock_path(self) -> Path:
         return self.path / "lock"
 
-    def lock_holder(self, now: float | None = None, machine: str | None = None) -> dict | None:
-        """Who holds a fresh lock (None: free, or stale). Stale: older than VAULT_LOCK_STALE_H, or held by a process
-        on `machine` (this PC) that no longer runs, or unreadable and older than a minute."""
-        now = time.time() if now is None else now
+    @property
+    def locked(self) -> bool:
+        """This object holds the lock."""
+        return self._lock_text is not None
+
+    def _read_lock(self, now: float, machine: str | None) -> tuple[str | None, dict | None]:
+        """(the lock file's text, its holder when the lock is fresh; None when free or stale). Stale: held by a
+        process of this PC that no longer runs; or, held from another PC, older than VAULT_LOCK_STALE_H; or
+        unreadable and older than a minute. A live process of this PC holds it however old."""
         try:
             text = self.lock_path.read_text(encoding="utf-8")
             age_file = now - self.lock_path.stat().st_mtime
         except FileNotFoundError:
-            return None
+            return None, None
         except OSError:
-            return {"machine": "?", "pid": 0, "started": now}  # cannot tell: treat as held
+            return None, {"machine": "?", "pid": 0, "started": now}  # cannot tell: treat as held
         try:
             held = json.loads(text)
             started = float(held["started"])
         except (ValueError, KeyError, TypeError):
-            return None if age_file > LOCK_GRACE_S else {"machine": "?", "pid": 0, "started": now}
-        if now - started > VAULT_LOCK_STALE_H * 3600:
-            return None
-        if machine and held.get("machine") == machine and held.get("host") in (None, socket.gethostname()) \
-                and not pid_alive(int(held.get("pid") or 0)):
-            return None
-        return held
+            return text, (None if age_file > LOCK_GRACE_S else {"machine": "?", "pid": 0, "started": now})
+        if machine and held.get("machine") == machine and held.get("host") in (None, socket.gethostname()):
+            pid = int(held.get("pid") or 0)
+            alive = pid_alive(pid)
+            born = _created(pid) if alive else None
+            alive = alive and (born is None or born <= started + 5)  # not a later process given the same pid
+            return text, (held if alive else None)
+        return text, (None if now - started > VAULT_LOCK_STALE_H * 3600 else held)
+
+    def lock_holder(self, now: float | None = None, machine: str | None = None) -> dict | None:
+        return self._read_lock(time.time() if now is None else now, machine)[1]
 
     def lock(self, machine: str, now: float | None = None) -> None:
+        """Take the lock: an exclusive create, so two starters never both hold it. A stale lock is removed only
+        while it still holds the text judged stale."""
         now = time.time() if now is None else now
-        held = self.lock_holder(now, machine)
-        if held is not None:
-            when = datetime.fromtimestamp(float(held.get("started") or now)).strftime("%d %b %H:%M")
-            raise VaultLocked(f"the vault is in use by the {held.get('machine')} (pid {held.get('pid')}, since {when})")
-        try:
-            self.lock_path.unlink()  # stale (or none)
-        except FileNotFoundError:
-            pass
         text = json.dumps({"machine": machine, "host": socket.gethostname(), "pid": os.getpid(), "started": now})
-        try:
-            fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError as err:
-            raise VaultLocked("the vault was locked by another run just now") from err
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        self._lock_text = text
+        for _ in range(3):
+            try:
+                fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                old, held = self._read_lock(now, machine)
+                if held is not None:
+                    when = datetime.fromtimestamp(float(held.get("started") or now)).strftime("%d %b %H:%M")
+                    raise VaultLocked(f"the vault is in use by the {held.get('machine')} (pid {held.get('pid')}, "
+                                      f"since {when})") from None
+                try:
+                    if old is not None and self.lock_path.read_text(encoding="utf-8") == old:
+                        self.lock_path.unlink()
+                except FileNotFoundError:
+                    pass
+                continue
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+            self._lock_text = text
+            return
+        raise VaultLocked("the vault was locked by another run just now")
 
     def unlock(self) -> None:
         if self._lock_text is None:
@@ -318,14 +420,34 @@ class Vault:
             pass
         self._lock_text = None
 
+    @contextmanager
+    def holding_lock(self, machine: str) -> Iterator[None]:
+        """The lock for the block (already held: kept as it is)."""
+        if self.locked:
+            yield
+            return
+        self.lock(machine)
+        try:
+            yield
+        finally:
+            self.unlock()
+
     # ---- housekeeping
+    @property
+    def tmp_dir(self) -> Path:
+        """The vault's own work folder (staged Git bundles, SQLite copies): emptied by every run."""
+        folder = self.path / "tmp"
+        folder.mkdir(exist_ok=True)
+        return folder
+
     def clean_tmp(self) -> int:
-        """Delete the .tmp files a stopped run (a pulled drive) left behind. Only call with the lock held."""
+        """Delete what a stopped run (a pulled drive) left behind: .tmp files under the vault's own folders and
+        everything in its tmp folder. Only inside this vault folder, and only with the lock held."""
         gone = 0
-        for sub in ("packs", "objects", "snapshots", "index"):
+        for sub in ("packs", "objects", "snapshots", "index", "tmp"):
             for dirpath, _dirs, names in os.walk(self.path / sub):
                 for name in names:
-                    if name.endswith(TMP):
+                    if name.endswith(TMP) or sub == "tmp":
                         try:
                             os.unlink(os.path.join(dirpath, name))
                             gone += 1
@@ -337,6 +459,26 @@ class Vault:
         stamp = datetime.fromtimestamp(time.time() if now is None else now).strftime("%Y-%m-%d %H:%M:%S")
         with (self.path / "log.txt").open("a", encoding="utf-8") as f:
             f.write(f"{stamp} {line}\n")
+
+    def _quarantine(self, path: Path, why: str) -> None:
+        """Rename a damaged pack or object to <name>.bad (kept, never used again). Only with the lock held."""
+        bad = path.with_name(path.name + BAD)
+        n = 1
+        while bad.exists():
+            n += 1
+            bad = path.with_name(f"{path.name}.{n}{BAD}")
+        os.replace(path, bad)
+        line = f"quarantined {path.parent.name}/{path.name} as {bad.name}: {why}"
+        self.problems.append(line)
+        try:
+            self.log(line)
+        except OSError:
+            pass
+
+    def _check_space(self, need: int) -> None:
+        free = shutil.disk_usage(self.path).free
+        if free < need + self.min_free:
+            raise VaultError(f"the vault's drive is nearly full ({human(free)} free): the run stopped")
 
     # ---- index
     @property
@@ -351,7 +493,8 @@ class Vault:
 
     def load_index(self) -> None:
         """Which pack holds each small object, from the index cache; a pack the cache lacks, or lists at another size,
-        is read from its ZIP directory, and a pack gone from the drive is dropped. Large objects are listed from
+        is read from its ZIP directory, and a pack gone from the drive is dropped. A pack that cannot be read is
+        left out (its objects count as missing) and, with the lock held, quarantined. Large objects are listed from
         objects/."""
         try:
             doc = json.loads(self.index_path.read_text(encoding="utf-8"))
@@ -371,7 +514,10 @@ class Vault:
                 with zipfile.ZipFile(path) as zf:
                     packs[pack_id] = {"size": size, "objects": zf.namelist()}
             except (OSError, zipfile.BadZipFile) as err:
-                raise VaultError(f"pack {path.name} unreadable ({err})") from err
+                if self.locked:
+                    self._quarantine(path, f"unreadable ({err})")
+                else:
+                    self.problems.append(f"pack {pack_id} unreadable ({err})")
         if set(cached) - set(packs):
             self._index_dirty = True
         self._index_packs = packs
@@ -411,14 +557,15 @@ class Vault:
         if self.has(sha):
             return False
         if len(data) >= self.pack_max_object:
+            self._check_space(len(data))
             dst = self.object_path(sha)
             dst.parent.mkdir(exist_ok=True)
             _write_atomic(dst, data)
             self.large.add(sha)
             return True
         if self._pack is None:
-            stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
-            self._pack = _Pack(self.path / "packs", f"{stamp}-{uuid.uuid4().hex[:8]}")
+            self._check_space(self.pack_target)
+            self._pack = _Pack(self.path / "packs", f"{utc_stamp(time.time())}-{uuid.uuid4().hex[:8]}")
         self._pack.add(sha, data)
         if self._pack.size() >= self.pack_target:
             self.seal()
@@ -435,6 +582,7 @@ class Vault:
             raise SourceChanged(f"cannot read ({err.strerror or err})") from err
         if size < self.pack_max_object:
             return self.put_bytes(sha, _read_source(src))
+        self._check_space(size)
         dst = self.object_path(sha)
         dst.parent.mkdir(exist_ok=True)
         tmp = dst.with_name(dst.name + TMP)
@@ -464,8 +612,33 @@ class Vault:
         self.large.add(sha)
         return True
 
+    def adopt(self, path: Path) -> tuple[str, int, bool]:
+        """Store a work file already on the vault's drive (in tmp/), then delete it: (sha256, size, newly stored).
+        A large one is renamed into objects/ (no second copy)."""
+        h, size = hashlib.sha256(), 0
+        with path.open("rb") as f:
+            for chunk in iter(lambda: f.read(CHUNK), b""):
+                h.update(chunk)
+                size += len(chunk)
+        sha = h.hexdigest()
+        if self.has(sha):
+            path.unlink()
+            return sha, size, False
+        if size >= self.pack_max_object:
+            _fsync_path(path)
+            dst = self.object_path(sha)
+            dst.parent.mkdir(exist_ok=True)
+            os.replace(path, dst)
+            self.large.add(sha)
+            return sha, size, True
+        self.put_bytes(sha, path.read_bytes())
+        path.unlink()
+        return sha, size, True
+
     def seal(self) -> None:
-        """Close the open pack and rename it into place; its objects join the index."""
+        """Close the open pack, rename it into place, then read every member back against its sha256: only then do
+        its objects join the index. A pack that fails is quarantined and the run stops (raises VaultError); the
+        next run stores those objects again."""
         pack, self._pack = self._pack, None
         if pack is None:
             return
@@ -473,6 +646,11 @@ class Vault:
             pack.abort()
             return
         pack.seal()
+        problems, _n, _b = _member_problems(pack.final, pack.shas)
+        if problems:
+            self._quarantine(pack.final, f"failed its check after writing ({'; '.join(problems[:3])})")
+            raise VaultError(f"pack {pack.id} failed its check after writing: quarantined; the next run stores its "
+                             "objects again")
         self._index_packs[pack.id] = {"size": pack.final.stat().st_size, "objects": list(pack.shas)}
         self.packed.update((sha, pack.id) for sha in pack.shas)
         self._index_dirty = True
@@ -485,14 +663,15 @@ class Vault:
 
     # ---- snapshots
     def snapshots(self, machine: str | None = None) -> list[Path]:
-        """Snapshot files, oldest first (by name), of one machine or all."""
+        """Snapshot files, oldest first (by the time in their names), of one machine or all."""
         base = self.path / "snapshots"
         folders = [base / machine] if machine else (sorted(p for p in base.iterdir() if p.is_dir())
                                                     if base.is_dir() else [])
         out: list[Path] = []
         for folder in folders:
             if folder.is_dir():
-                out += sorted(p for p in folder.iterdir() if p.name.endswith(".json.gz"))
+                out += sorted((p for p in folder.iterdir() if p.name.endswith(".json.gz")),
+                              key=lambda p: stamp_time(p.name))
         return out
 
     @staticmethod
@@ -500,23 +679,39 @@ class Vault:
         try:
             with gzip.open(path, "rb") as f:
                 doc = json.loads(f.read().decode("utf-8"))
-        except (OSError, ValueError, EOFError) as err:
-            raise VaultError(f"snapshot {path.name} unreadable ({err})") from err
+            if not isinstance(doc, dict):
+                raise ValueError("not a snapshot")
+        except (OSError, ValueError, EOFError, zlib.error) as err:
+            raise VaultError(f"snapshot {path.parent.name}/{path.name} unreadable ({err})") from err
         doc.setdefault("files", {})
         doc.setdefault("git", {})
         return doc
 
+    def latest_readable(self, machine: str) -> tuple[Path, dict] | None:
+        """The newest snapshot of `machine` that can be read; a damaged newer one is noted in `problems`."""
+        for snap in reversed(self.snapshots(machine)):
+            try:
+                return snap, self.read_snapshot(snap)
+            except VaultError as err:
+                self.problems.append(str(err))
+                if self.locked:
+                    try:
+                        self.log(f"{err}: the snapshot before it is used")
+                    except OSError:
+                        pass
+        return None
+
     def latest(self, machine: str) -> dict | None:
-        snaps = self.snapshots(machine)
-        return self.read_snapshot(snaps[-1]) if snaps else None
+        found = self.latest_readable(machine)
+        return found[1] if found else None
 
     def find_snapshot(self, name: str | None, machine: str) -> Path:
-        """A snapshot by name: None (the latest of `machine`), "<stamp>", "<machine>/<stamp>" or a path."""
+        """A snapshot by name: None (the newest readable of `machine`), "<stamp>", "<machine>/<stamp>" or a path."""
         if name is None:
-            snaps = self.snapshots(machine)
-            if not snaps:
-                raise VaultError(f"no snapshot of the {machine} in the vault yet")
-            return snaps[-1]
+            found = self.latest_readable(machine)
+            if not found:
+                raise VaultError(f"no readable snapshot of the {machine} in the vault")
+            return found[0]
         if Path(name).is_file():
             return Path(name)
         want = name.replace("\\", "/").removesuffix(".json.gz")
@@ -528,7 +723,7 @@ class Vault:
     def write_snapshot(self, machine: str, doc: dict, now: float) -> Path:
         folder = self.path / "snapshots" / machine
         folder.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.fromtimestamp(now).strftime("%Y-%m-%dT%H%M%S")
+        stamp = utc_stamp(now)
         path, n = folder / f"{stamp}.json.gz", 1
         while path.exists():
             n += 1
@@ -563,108 +758,178 @@ class Vault:
                 n += len(chunk)
         return h.hexdigest(), n
 
-    def verify(self, sample_pct: float | None = None, seed: int | None = None) -> VerifyReport:
+    def verify(self, sample_pct: float | None = None, seed: int | None = None, deadline: float | None = None,
+               clock: Callable[[], float] = time.monotonic, since: float | None = None) -> VerifyReport:
         """Read packs and objects back and check each against its sha256 (all, or a random `sample_pct` %), and that
-        every object any snapshot names is in the vault."""
+        every object the snapshots name is in the vault: every snapshot, or with `since` only each machine's
+        newest and those written after `since`. With the lock held, a damaged pack or object is quarantined, so the
+        next backup stores its content again. Stops at `deadline` (report.stopped)."""
         self.load_index()
         rng = random.Random(seed)
         rep = VerifyReport()
+        rep.errors += self.problems  # packs found unreadable just now (quarantined when the lock is held)
 
         def chosen() -> bool:
             return sample_pct is None or rng.random() * 100 < sample_pct
 
+        def out_of_time() -> bool:
+            rep.stopped = rep.stopped or (deadline is not None and clock() > deadline)
+            return rep.stopped
+
         for pack_id, path in sorted(self.pack_files().items()):
+            if out_of_time():
+                return rep
             rep.packs += 1
-            try:
-                with zipfile.ZipFile(path) as zf:
-                    for sha in zf.namelist():
-                        if not chosen():
-                            continue
-                        try:
-                            h, n = hashlib.sha256(), 0
-                            with zf.open(sha) as f:
-                                for chunk in iter(lambda: f.read(CHUNK), b""):
-                                    h.update(chunk)
-                                    n += len(chunk)
-                        except (OSError, zipfile.BadZipFile, zlib.error, EOFError) as err:
-                            rep.errors.append(f"pack {pack_id}: {sha[:12]} unreadable ({err})")
-                            continue
-                        rep.objects += 1
-                        rep.bytes += n
-                        if h.hexdigest() != sha:
-                            rep.errors.append(f"pack {pack_id}: {sha[:12]} does not match its sha256")
-            except (OSError, zipfile.BadZipFile) as err:
-                rep.errors.append(f"pack {pack_id}: unreadable ({err})")
+            problems, checked, nbytes = _member_problems(path, chosen=chosen)
+            rep.objects += checked
+            rep.bytes += nbytes
+            if problems:
+                rep.errors += [f"pack {pack_id}: {p}" for p in problems]
+                if self.locked:
+                    self._quarantine(path, "; ".join(problems[:3]))
+                    rep.quarantined.append(f"pack {pack_id}")
         for sha in sorted(self.large):
             if not chosen():
                 continue
+            if out_of_time():
+                return rep
             try:
                 got, n = self._hash_object(sha)
             except OSError as err:
-                rep.errors.append(f"object {sha[:12]}: unreadable ({err})")
-                continue
+                got, n = f"unreadable ({err})", 0
             rep.objects += 1
             rep.bytes += n
             if got != sha:
-                rep.errors.append(f"object {sha[:12]}: does not match its sha256")
-        for snap in self.snapshots():
+                rep.errors.append(f"object {sha[:12]}: " + (got if got.startswith("unreadable")
+                                                             else "does not match its sha256"))
+                if self.locked:
+                    self._quarantine(self.object_path(sha), "does not match its sha256")
+                    rep.quarantined.append(f"object {sha[:12]}")
+        if rep.quarantined:
+            self.load_index()
+        snaps = self.snapshots()
+        if since is not None:
+            newest = {}
+            for snap in snaps:
+                newest[snap.parent.name] = snap
+            snaps = [s for s in snaps if s in newest.values() or stamp_time(s.name)[0] > since]
+        for snap in snaps:
+            if out_of_time():
+                return rep
             rep.snapshots += 1
             try:
                 doc = self.read_snapshot(snap)
             except VaultError as err:
                 rep.errors.append(str(err))
                 continue
-            entries = list(doc["files"].values()) + list(doc["git"].values())
-            lost = sum(1 for e in entries if not self.has(e[0]))
+            shas = [e[0] for e in doc["files"].values()]
+            for entry in doc["git"].values():
+                if isinstance(entry, dict):
+                    shas += [b[0] for b in entry.get("chain") or []]
+            lost = sum(1 for s in shas if not self.has(s))
             if lost:
                 rep.errors.append(f"snapshot {snap.parent.name}/{snap.name}: {lost} objects missing from the vault")
         return rep
 
-    def restore(self, doc: dict, prefix: str, to_dir: Path, overwrite: bool = False) -> RestoreReport:
+    def restore(self, doc: dict, prefix: str, to_dir: Path, overwrite: bool = False,
+                machine: str = "restore") -> RestoreReport:
         """Write the snapshot's files under `prefix` into to_dir/<path>, each checked against its sha256 before it is
-        renamed into place. A file already there with the right content is left; one with other content is kept
-        unless `overwrite`."""
+        renamed into place. A file already there with the right content is left; one with other content is kept,
+        or with `overwrite` replaced only after its current content is stored in the vault (under the vault's lock;
+        logged) - if that store fails, it is not replaced."""
         rep = RestoreReport()
         prefix = prefix.replace("\\", "/").strip("/")
         to_dir = Path(to_dir)
+        todo: list[tuple[str, str]] = []
+        replace: dict[str, Path] = {}
         for rel, entry in sorted(doc["files"].items()):
             if prefix and rel != prefix and not rel.startswith(prefix + "/"):
                 continue
-            sha = entry[0]
             if not safe_rel(rel):
                 rep.refused.append(f"{rel}: not a safe path")
                 continue
             dst = to_dir / rel
-            if dst.is_file():
-                if _file_sha(dst) == sha:
-                    rep.same.append(rel)
+            try:
+                if dst.exists() and not dst.is_file():
+                    rep.refused.append(f"{rel}: a folder is in its place")
                     continue
-                if not overwrite:
-                    rep.kept.append(rel)
-                    continue
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dst.with_name(dst.name + ".vault-tmp")
+                if dst.is_file():
+                    if _file_sha(dst) == entry[0]:
+                        rep.same.append(rel)
+                        continue
+                    if not overwrite:
+                        rep.kept.append(rel)
+                        continue
+                    replace[rel] = dst
+            except OSError as err:
+                rep.refused.append(f"{rel}: cannot read what is there ({err.strerror or err})")
+                continue
+            todo.append((rel, entry[0]))
+        if replace:
+            self._save_live(replace, rep, machine)
+            todo = [(rel, sha) for rel, sha in todo if rel not in replace or rel in rep.saved]
+        for rel, sha in todo:
+            dst = to_dir / rel
+            tmp = dst.with_name(dst.name + RESTORE_TMP)
             h = hashlib.sha256()
             try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
                 with self.open_object(sha) as src, tmp.open("wb") as out:
                     for chunk in iter(lambda: src.read(CHUNK), b""):
                         h.update(chunk)
                         out.write(chunk)
-            except (OSError, zipfile.BadZipFile, zlib.error, EOFError, VaultError) as err:
-                tmp.unlink(missing_ok=True)
-                rep.refused.append(f"{rel}: unreadable in the vault ({err})")
+            except (OSError, KeyError, zipfile.BadZipFile, zlib.error, EOFError, VaultError) as err:
+                _unlink_quietly(tmp)
+                rep.refused.append(f"{rel}: not written ({err})")
                 continue
             if h.hexdigest() != sha:
-                tmp.unlink(missing_ok=True)
+                _unlink_quietly(tmp)
                 rep.refused.append(f"{rel}: the vault's copy does not match its sha256")
                 continue
-            os.replace(tmp, dst)
+            try:
+                os.replace(tmp, dst)
+            except OSError as err:
+                _unlink_quietly(tmp)
+                rep.refused.append(f"{rel}: cannot be put in place ({err.strerror or err})")
+                continue
             rep.written.append(rel)
         return rep
 
+    def _save_live(self, replace: dict[str, Path], rep: RestoreReport, machine: str) -> None:
+        """Store the live files a restore is about to replace; those stored go to rep.saved, the rest to refused."""
+        failed: set[str] = set()
+        try:
+            with self.holding_lock(machine):
+                self.load_index()
+                stored: dict[str, str] = {}
+                for rel, dst in replace.items():
+                    try:
+                        sha = _file_sha(dst)
+                    except OSError as err:
+                        failed.add(rel)
+                        rep.refused.append(f"{rel}: its live copy could not be read, so not replaced ({err})")
+                        continue
+                    try:
+                        self.put_file(sha, dst)
+                    except SourceChanged as err:
+                        failed.add(rel)
+                        rep.refused.append(f"{rel}: its live copy could not be stored first, so not replaced ({err})")
+                        continue
+                    stored[rel] = sha
+                self.seal()
+                self.save_index()
+                for rel, sha in stored.items():
+                    self.log(f"restore on the {machine}: stored the live {rel} ({sha[:12]}) before replacing it")
+                    rep.saved.append(rel)
+        except (OSError, VaultError) as err:
+            self.abort()
+            rep.refused += [f"{rel}: its live copy could not be stored first, so not replaced ({err})"
+                            for rel in replace if rel not in failed]
+            rep.saved.clear()
+
     def save_object(self, sha: str, dst: Path) -> None:
         """Copy one object (a Git bundle) to dst, checked against its sha256."""
-        tmp = dst.with_name(dst.name + ".vault-tmp")
+        tmp = dst.with_name(dst.name + RESTORE_TMP)
         h = hashlib.sha256()
         with self.open_object(sha) as src, tmp.open("wb") as out:
             for chunk in iter(lambda: src.read(CHUNK), b""):
@@ -682,10 +947,19 @@ class Vault:
         large_bytes = sum(self.object_path(s).stat().st_size for s in self.large)
         per_machine = {}
         for snap in self.snapshots():
-            n, last = per_machine.get(snap.parent.name, (0, ""))
-            per_machine[snap.parent.name] = (n + 1, max(last, snap.name.removesuffix(".json.gz")))
+            n, _last = per_machine.get(snap.parent.name, (0, ""))
+            per_machine[snap.parent.name] = (n + 1, snap.name.removesuffix(".json.gz"))  # oldest first
+        bad = sorted(p.name for p in self.path.rglob(f"*{BAD}"))
         return {"packs": len(packs), "pack_bytes": pack_bytes, "packed_objects": len(self.packed),
-                "large_objects": len(self.large), "large_bytes": large_bytes, "snapshots": per_machine}
+                "large_objects": len(self.large), "large_bytes": large_bytes, "snapshots": per_machine,
+                "bad": bad, "free": shutil.disk_usage(self.path).free}
+
+
+def _unlink_quietly(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
 
 
 def _read_source(path: Path) -> bytes:
@@ -703,10 +977,15 @@ def _file_sha(path: Path) -> str:
     return h.hexdigest()
 
 
-def check_manifest(doc: dict, manifest: Path, prefix: str) -> ManifestReport:
-    """Compare a manifest's (path, sha256) rows with a snapshot: each row's file is <prefix>/<path>."""
+def check_manifest(doc: dict, manifest: Path, prefix: str, fold: bool | None = None,
+                   vault: Vault | None = None) -> ManifestReport:
+    """Compare a manifest's (path, sha256) rows with a snapshot: each row's file is <prefix>/<path>; on Windows
+    (`fold`) paths match whatever their case. With `vault` (content only), each row's sha256 need only be somewhere
+    in the vault, whatever the path."""
     rep = ManifestReport()
     prefix = prefix.replace("\\", "/").strip("/")
+    fold = sys.platform == "win32" if fold is None else fold
+    files = {k.casefold(): v for k, v in doc["files"].items()} if fold else doc["files"]
     with Path(manifest).open(newline="", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
         fields = {k.lower(): k for k in reader.fieldnames or []}
@@ -716,7 +995,10 @@ def check_manifest(doc: dict, manifest: Path, prefix: str) -> ManifestReport:
             path = (row[fields["path"]] or "").replace("\\", "/").strip("/")
             want = (row[fields["sha256"]] or "").strip().lower()
             rel = f"{prefix}/{path}" if prefix else path
-            entry = doc["files"].get(rel)
+            if vault is not None:
+                (rep.match if vault.has(want) else rep.missing).append(rel)
+                continue
+            entry = files.get(rel.casefold() if fold else rel)
             if entry is None:
                 rep.missing.append(rel)
             elif entry[0] != want:
@@ -732,4 +1014,3 @@ def human(n: float) -> str:
             return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
         n /= 1024
     return f"{n:.1f} TB"
-

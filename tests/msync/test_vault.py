@@ -4,6 +4,7 @@ import gzip
 import hashlib
 import json
 import os
+import subprocess
 import time
 import zipfile
 from pathlib import Path
@@ -29,7 +30,7 @@ class VaultCase(TempDirCase):
         self.cfg = Settings(home=self.tmp / "pc", machine="desktop", repos=(), plain_roots={"Data": []})
         self.drive = self.tmp / "drive"
         self.drive.mkdir()
-        self.vault = init_vault(self.drive, pack_max_object=SMALL, pack_target=TARGET)
+        self.vault = init_vault(self.drive, pack_max_object=SMALL, pack_target=TARGET, min_free=0)
         self.now = time.time() + 1000  # every file written below is older than STABLE_S at this time
 
     def write(self, rel: str, data: bytes | str, age: float = 600) -> Path:
@@ -40,7 +41,7 @@ class VaultCase(TempDirCase):
         return p
 
     def open_vault(self) -> Vault:
-        return Vault(self.vault.path, pack_max_object=SMALL, pack_target=TARGET)
+        return Vault(self.vault.path, pack_max_object=SMALL, pack_target=TARGET, min_free=0)
 
     def run_backup(self, **kw):
         self.now += 61
@@ -320,29 +321,117 @@ class GitBundleTest(VaultCase):
         self.repo.mkdir(parents=True)
         run(self.repo, "init", "-b", "main")
         _identity(self.repo)
-        (self.repo / "code.py").write_text("x = 1\n")
-        run(self.repo, "add", ".")
-        run(self.repo, "commit", "-m", "local only commit")
+        (self.repo / ".gitignore").write_text(".env\nJPMQS.txt\ndata/\n")
+        self.commit("code.py", "x = 1\n", "first local commit")
         self.cfg = Settings(home=self.cfg.home, machine="desktop", repos=("R",), plain_roots={"Data": []})
         self.write("a.csv", "1\n")
 
-    def test_a_bundle_is_made_once_per_refs_change_and_restores_with_git_clone(self) -> None:
+    def commit(self, name: str, text: str, message: str) -> None:
+        (self.repo / name).write_text(text)
+        run(self.repo, "add", ".")
+        run(self.repo, "commit", "-m", message)
+
+    def chain(self, name: str = "R") -> list:
+        return self.latest()["git"][name]["chain"]
+
+    def restored(self, name: str = "R") -> Path:
+        out = self.tmp / f"restored-{name}-{len(list(self.tmp.glob('restored-*')))}"
+        vault_backup.restore_git(self.open_vault(), self.latest()["git"][name], out)
+        return out
+
+    def test_bundles_are_incremental_and_restore_git_rebuilds_the_repo(self) -> None:
         res = self.run_backup()
         self.assertEqual(res.bundles, 1, res.unreadable)
-        first = self.latest()["git"]["R"]
+        self.assertEqual(len(self.chain()), 1)
         res = self.run_backup()
         self.assertEqual((res.bundles, res.new_objects), (0, 0))
         self.assertIsNone(res.snapshot)
-        (self.repo / "code.py").write_text("x = 2\n")
-        run(self.repo, "commit", "-am", "second local commit")
+        self.commit("code.py", "x = 2\n", "second local commit")
         res = self.run_backup()
         self.assertEqual(res.bundles, 1)
-        self.assertNotEqual(self.latest()["git"]["R"][0], first[0])
-        bundle = self.tmp / "R.bundle"
-        self.open_vault().save_object(self.latest()["git"]["R"][0], bundle)
-        run(self.tmp, "clone", str(bundle), "restored")
-        self.assertIn("second local commit", run(self.tmp / "restored", "log", "--oneline"))
-        self.assertEqual((self.tmp / "restored" / "code.py").read_text(), "x = 2\n")
+        chain = self.chain()
+        self.assertEqual(len(chain), 2)
+        inc = self.tmp / "inc.bundle"
+        self.open_vault().save_object(chain[1][0], inc)
+        header = inc.read_bytes().split(b"\n\n")[0]
+        self.assertIn(b"\n-", header)  # an increment: it names the commit it builds on (a prerequisite)
+        out = self.restored()
+        log = run(out, "log", "--oneline", "main")
+        self.assertIn("second local commit", log)
+        self.assertIn("first local commit", log)
+        self.assertEqual((out / "code.py").read_text(), "x = 2\n")
+        self.assertEqual(run(out, "symbolic-ref", "HEAD"), "refs/heads/main")
+        self.assertEqual(run(out, "for-each-ref", "refs/vault-restore"), "")
+
+    def test_a_ref_moved_to_known_history_needs_no_bundle_but_its_tip_is_kept(self) -> None:
+        self.commit("code.py", "x = 2\n", "second")
+        self.run_backup()
+        run(self.repo, "branch", "old", "HEAD~1")
+        res = self.run_backup()
+        self.assertEqual(res.bundles, 0)
+        self.assertIsNotNone(res.snapshot)
+        self.assertIn("refs/heads/old", self.latest()["git"]["R"]["tips"])
+        out = self.restored()
+        self.assertEqual(run(out, "rev-parse", "old"), run(self.repo, "rev-parse", "old"))
+
+    def test_a_full_bundle_restarts_the_chain_after_its_limit_or_a_month(self) -> None:
+        with mock.patch.object(vault_backup, "VAULT_CHAIN_MAX", 2):
+            self.run_backup()
+            self.commit("a.py", "1\n", "c2")
+            self.run_backup()
+            self.assertEqual(len(self.chain()), 2)
+            self.commit("a.py", "2\n", "c3")
+            self.run_backup()
+            self.assertEqual(len(self.chain()), 1)  # a new full bundle
+        self.commit("a.py", "3\n", "c4")
+        self.run_backup()
+        self.assertEqual(len(self.chain()), 2)
+        self.now += 31 * 86400
+        self.commit("a.py", "4\n", "c5")
+        self.run_backup()
+        self.assertEqual(len(self.chain()), 1)
+        self.assertIn("c5", run(self.restored(), "log", "--oneline"))
+
+    def test_a_stash_or_filter_branch_backup_with_secrets_never_reaches_the_vault(self) -> None:
+        (self.repo / ".env").write_text("TOKEN=STASHSECRET\n")
+        (self.repo / "JPMQS.txt").write_text("client_secret=STASHSECRET2\n")
+        run(self.repo, "stash", "push", "-a", "-m", "wip")  # the stash holds the ignored files
+        run(self.repo, "update-ref", "refs/original/refs/heads/main", "refs/stash")
+        res = self.run_backup()
+        self.assertEqual(res.bundles, 1)
+        self.assertNotIn("refs/stash", self.latest()["git"]["R"]["tips"])
+        bundle = self.tmp / "b.bundle"
+        self.open_vault().save_object(self.chain()[0][0], bundle)
+        heads = run(self.tmp, "bundle", "list-heads", str(bundle))
+        self.assertNotIn("refs/stash", heads)
+        self.assertNotIn("refs/original", heads)
+        out = self.restored()
+        everything = subprocess.run(["git", "-C", str(out), "cat-file", "--batch-all-objects", "--batch"],
+                                    capture_output=True).stdout
+        self.assertNotIn(b"STASHSECRET", everything)
+        run(self.repo, "stash", "push", "-a", "-m", "again")  # a stash alone is no reason for a new bundle
+        self.assertEqual(self.run_backup().bundles, 0)
+
+    def test_a_worktree_shares_its_repos_chain(self) -> None:
+        run(self.repo, "worktree", "add", str(self.cfg.home / "R_wt"), "-b", "wt")
+        self.cfg = Settings(home=self.cfg.home, machine="desktop", repos=("R", "R_wt"), plain_roots={"Data": []})
+        res = self.run_backup()
+        self.assertEqual(res.bundles, 1)
+        git = self.latest()["git"]
+        self.assertEqual(git["R"]["chain"], git["R_wt"]["chain"])
+
+    def test_bundles_are_staged_inside_the_vaults_tmp_folder(self) -> None:
+        seen = []
+        real = vault_backup.make_bundle
+
+        def record(repo, dst, *a, **k):
+            seen.append(dst)
+            return real(repo, dst, *a, **k)
+
+        with mock.patch.object(vault_backup, "make_bundle", record):
+            self.run_backup()
+        self.assertEqual([p.parent for p in seen], [self.vault.path / "tmp"])
+        self.assertEqual(list((self.vault.path / "tmp").iterdir()), [])
 
     def test_a_repo_directly_under_a_plain_root_is_bundled(self) -> None:
         nested = self.cfg.home / "Data" / "fxmgt"
@@ -355,6 +444,15 @@ class GitBundleTest(VaultCase):
         self.run_backup()
         self.assertEqual(sorted(self.latest()["git"]), ["Data/fxmgt", "R"])
 
+    def test_a_repo_git_cannot_list_stops_the_run_without_a_snapshot(self) -> None:
+        from machine_sync import data_files as df
+
+        failing = subprocess.CompletedProcess([], 128, "", "fatal: index file corrupt")
+        with mock.patch.object(df, "git", return_value=failing):
+            res = self.run_backup()
+        self.assertIn("could not list", res.error)
+        self.assertEqual(self.snapshots(), [])
+
 
 class LockTest(VaultCase):
     def test_a_second_writer_is_refused(self) -> None:
@@ -365,11 +463,12 @@ class LockTest(VaultCase):
         self.assertIn("in use", res.error)
         self.assertTrue((self.vault.path / "lock").exists())  # the holder's lock is left alone
 
-    def test_a_stale_lock_expires(self) -> None:
+    def test_another_pcs_lock_expires_after_six_hours(self) -> None:
         old = time.time() - 7 * 3600
         (self.vault.path / "lock").write_text(json.dumps({"machine": "laptop", "pid": 1, "started": old}))
         v = self.open_vault()
         v.lock("desktop")
+        self.assertIn('"desktop"', (self.vault.path / "lock").read_text())
         v.unlock()
         self.assertFalse((self.vault.path / "lock").exists())
 
@@ -381,6 +480,11 @@ class LockTest(VaultCase):
         v = self.open_vault()
         v.lock("desktop")
         v.unlock()
+
+    def test_a_live_process_of_this_pc_keeps_its_lock_however_old(self) -> None:
+        self.open_vault().lock("desktop")  # held by this (live) process
+        with self.assertRaises(VaultLocked):
+            self.open_vault().lock("desktop", now=time.time() + 8 * 3600)
 
 
 class FindTest(VaultCase):
@@ -394,10 +498,245 @@ class FindTest(VaultCase):
         self.assertEqual(find_vault([empty, self.drive, other]).id, self.vault.id)
         self.assertIsNone(find_vault([empty]))
 
-    def test_init_refuses_an_existing_vault(self) -> None:
+    def test_init_refuses_an_existing_vault_but_completes_an_interrupted_one(self) -> None:
         with self.assertRaises(VaultError):
             init_vault(self.drive)
+        half = self.tmp / "half"
+        (half / "MachineSyncVault" / "packs").mkdir(parents=True)  # stopped before VAULT.json
+        self.assertTrue(init_vault(half).id)
 
-    def test_a_broken_vault_is_skipped(self) -> None:
+    def test_a_broken_or_unmarked_vault_is_skipped(self) -> None:
         (self.vault.path / "VAULT.json").write_text("{not json")
         self.assertIsNone(find_vault([self.drive]))
+        (self.vault.path / "VAULT.json").write_text(json.dumps({"id": "x", "format": 1}))  # no marker
+        self.assertIsNone(find_vault([self.drive]))
+
+    def test_a_drive_root_is_never_the_vault(self) -> None:
+        root = self.tmp / "otherdrive"
+        (root / "packs").mkdir(parents=True)
+        (root / "VAULT.json").write_text(json.dumps({"id": "x", "format": 1, "kind": "machine_sync_vault"}))
+        (root / "packs" / "owner_file.tmp").write_text("the owner's")
+        self.assertIsNone(find_vault([root]))
+        self.assertIsNone(vault_mod.vault_dir(root))
+        with self.assertRaises(VaultError):
+            Vault(root)
+        self.assertTrue((root / "packs" / "owner_file.tmp").exists())
+
+
+class RepairTest(VaultCase):
+    def test_an_unreadable_pack_is_set_aside_and_its_objects_stored_again(self) -> None:
+        self.write("a.csv", "a" * 100)
+        self.write("b.csv", "b" * 100)
+        self.run_backup()
+        pack = next((self.vault.path / "packs").glob("*.zip"))
+        pack.write_bytes(pack.read_bytes()[: pack.stat().st_size // 2])  # a torn write
+        (self.vault.path / "index" / "packs.json").unlink()
+        res = self.run_backup()
+        self.assertTrue(res.complete, res.error)
+        self.assertEqual(res.new_objects, 2)  # stored again from the PC
+        self.assertTrue(res.problems)
+        self.assertTrue(pack.with_name(pack.name + ".bad").exists())  # kept, never deleted
+        self.assertIn("quarantined", (self.vault.path / "log.txt").read_text())
+        self.assertTrue(self.open_vault().verify().ok)
+
+    def test_a_damaged_newest_snapshot_falls_back_to_the_one_before(self) -> None:
+        self.write("a.csv", "1\n")
+        self.run_backup()
+        self.write("a.csv", "2\n", age=300)
+        self.run_backup()
+        newest = self.snapshots()[-1]
+        newest.write_bytes(newest.read_bytes()[:10])
+        self.write("b.csv", "3\n")
+        res = self.run_backup()
+        self.assertTrue(res.complete, res.error)
+        self.assertIsNotNone(res.snapshot)
+        self.assertTrue(any("unreadable" in p for p in res.problems))
+        self.assertEqual(set(self.latest()["files"]), {"Data/a.csv", "Data/b.csv"})
+
+    def test_a_pack_that_fails_its_check_after_writing_is_set_aside_and_stored_again(self) -> None:
+        self.write("a.csv", "a" * 100)
+        real = vault_mod._Pack.seal
+
+        def seal_then_rot(pack):
+            real(pack)
+            raw = bytearray(pack.final.read_bytes())
+            raw[40] ^= 0xFF  # inside the first member's data
+            pack.final.write_bytes(bytes(raw))
+
+        with mock.patch.object(vault_mod._Pack, "seal", seal_then_rot):
+            res = self.run_backup()
+        self.assertIn("failed its check", res.error)
+        self.assertEqual(self.snapshots(), [])
+        self.assertEqual(len(list((self.vault.path / "packs").glob("*.bad"))), 1)
+        res = self.run_backup()
+        self.assertTrue(res.complete, res.error)
+        self.assertEqual(res.new_objects, 1)
+        self.assertTrue(self.open_vault().verify().ok)
+
+    def test_verify_with_the_lock_sets_a_damaged_pack_aside_for_the_next_run(self) -> None:
+        self.write("a.csv", "a" * 100)
+        self.run_backup()
+        pack = next((self.vault.path / "packs").glob("*.zip"))
+        raw = bytearray(pack.read_bytes())
+        raw[40] ^= 0xFF
+        pack.write_bytes(bytes(raw))
+        self.assertEqual(self.run_backup().new_objects, 0)  # a damaged member is not seen without a check
+        v = self.open_vault()
+        with v.holding_lock("desktop"):
+            rep = v.verify()
+        self.assertFalse(rep.ok)
+        self.assertEqual(rep.quarantined, [f"pack {pack.name[:-4]}"])
+        self.assertEqual(self.run_backup().new_objects, 1)
+        self.assertTrue(self.open_vault().verify().ok)
+
+    def test_verify_stops_at_its_budget(self) -> None:
+        for i in range(5):
+            self.write(f"f{i}.bin", os.urandom(SMALL + 10))
+        self.run_backup()
+        ticks = iter(range(1000))
+        rep = self.open_vault().verify(deadline=2, clock=lambda: float(next(ticks)))
+        self.assertTrue(rep.stopped)
+        self.assertLess(rep.objects, 5)
+
+    def test_a_nearly_full_drive_stops_the_run_cleanly(self) -> None:
+        self.write("a.csv", "1\n")
+        res = backup(self.cfg, Vault(self.vault.path, min_free=1 << 60), now=self.now)
+        self.assertIn("nearly full", res.error)
+        self.assertEqual(self.snapshots(), [])
+
+
+class SqliteTest(VaultCase):
+    def setUp(self) -> None:
+        super().setUp()
+        import sqlite3
+
+        self.db = self.cfg.home / "Data" / "curve.db"
+        self.db.parent.mkdir(parents=True)
+        self.conn = sqlite3.connect(self.db)
+        self.conn.execute("pragma journal_mode=wal")
+        self.conn.execute("pragma wal_autocheckpoint=0")  # the rows stay in the WAL, as on the real PC
+        self.conn.execute("create table t (x)")
+        self.add_rows(3)
+
+    def tearDown(self) -> None:
+        self.conn.close()
+        super().tearDown()
+
+    def add_rows(self, n: int) -> None:
+        self.conn.executemany("insert into t values (?)", [(i,) for i in range(n)])
+        self.conn.commit()
+        old = self.now - 600
+        for p in (self.db, Path(f"{self.db}-wal")):
+            os.utime(p, (old, old))
+
+    def restored_rows(self) -> int:
+        import sqlite3
+
+        out = self.tmp / f"out{len(list(self.tmp.glob('out*')))}"
+        rep = self.open_vault().restore(self.latest(), "Data/curve.db", out)
+        self.assertEqual(rep.written, ["Data/curve.db"])
+        conn = sqlite3.connect(out / "Data" / "curve.db")
+        try:
+            return conn.execute("select count(*) from t").fetchone()[0]
+        finally:
+            conn.close()
+
+    def test_a_database_with_its_wal_is_stored_as_a_consistent_copy(self) -> None:
+        self.assertTrue(Path(f"{self.db}-wal").stat().st_size > 0)
+        res = self.run_backup()
+        self.assertTrue(res.complete, res.error)
+        self.assertEqual(list(self.latest()["files"]), ["Data/curve.db"])  # the -wal is not data
+        self.assertEqual(self.restored_rows(), 3)
+
+    def test_an_unchanged_database_is_not_copied_and_a_wal_change_is(self) -> None:
+        self.run_backup()
+        with mock.patch.object(vault_backup, "sqlite_copy", side_effect=AssertionError("copied")):
+            self.assertIsNone(self.run_backup().snapshot)
+        self.add_rows(2)  # only the WAL changes
+        self.assertIsNotNone(self.run_backup().snapshot)
+        self.assertEqual(self.restored_rows(), 5)
+
+    def test_a_failed_copy_keeps_the_previous_version(self) -> None:
+        self.run_backup()
+        before = self.latest()["files"]["Data/curve.db"]
+        self.add_rows(2)
+        with mock.patch.object(vault_backup, "sqlite_copy", side_effect=vault_mod.SourceChanged("locked")):
+            res = self.run_backup()
+        self.assertEqual(res.unstable, 1)
+        self.assertEqual(self.latest()["files"]["Data/curve.db"], before)
+
+
+class StampTest(VaultCase):
+    def test_snapshot_names_are_utc_and_sort_with_older_local_names(self) -> None:
+        from datetime import datetime
+
+        v = self.open_vault()
+        t = time.time()
+        new = v.write_snapshot("desktop", {"files": {"new": ["0", 0, 0]}}, t)
+        self.assertTrue(new.name.endswith("Z.json.gz"))
+        folder = new.parent
+        for when, tag in ((t - 3600, "older"), (t + 3600, "newer")):  # names the first version wrote (local time)
+            doc = {"files": {tag: ["0", 0, 0]}}
+            name = datetime.fromtimestamp(when).strftime("%Y-%m-%dT%H%M%S") + ".json.gz"
+            (folder / name).write_bytes(gzip.compress(json.dumps(doc).encode()))
+        order = [list(Vault.read_snapshot(p)["files"])[0] for p in v.snapshots("desktop")]
+        self.assertEqual(order, ["older", "new", "newer"])
+
+
+class RestoreSafetyTest(ReadBackTest):
+    def test_overwrite_stores_the_live_file_first_and_logs_it(self) -> None:
+        out = self.tmp / "out"
+        (out / "Data").mkdir(parents=True)
+        (out / "Data" / "s.csv").write_bytes(b"newer live content")
+        rep = self.open_vault().restore(self.latest(), "Data/s.csv", out, overwrite=True, machine="desktop")
+        self.assertEqual((rep.saved, rep.written), (["Data/s.csv"], ["Data/s.csv"]))
+        self.assertEqual((out / "Data" / "s.csv").read_bytes(), self.small)
+        self.assertTrue(self.open_vault().has(sha(b"newer live content")))
+        self.assertIn("before replacing it", (self.vault.path / "log.txt").read_text())
+        self.assertFalse((self.vault.path / "lock").exists())
+
+    def test_overwrite_refuses_when_the_live_file_cannot_be_stored(self) -> None:
+        out = self.tmp / "out"
+        (out / "Data").mkdir(parents=True)
+        (out / "Data" / "s.csv").write_bytes(b"mine")
+        with mock.patch.object(Vault, "put_file", side_effect=vault_mod.SourceChanged("locked")):
+            rep = self.open_vault().restore(self.latest(), "Data/s.csv", out, overwrite=True)
+        self.assertEqual(rep.written, [])
+        self.assertEqual(len(rep.refused), 1)
+        self.assertEqual((out / "Data" / "s.csv").read_bytes(), b"mine")
+
+    def test_restore_uses_a_temp_name_the_sync_skips_and_reports_bad_places(self) -> None:
+        from machine_sync.data_files import skipped
+
+        self.assertTrue(skipped("Data/s.csv" + vault_mod.RESTORE_TMP))
+        out = self.tmp / "out"
+        (out / "Data" / "s.csv").mkdir(parents=True)  # a folder where the file goes
+        rep = self.open_vault().restore(self.latest(), "Data", out)
+        self.assertEqual(rep.written, ["Data/deep/big.bin"])
+        self.assertEqual(len(rep.refused), 1)
+
+    def test_check_manifest_ignores_case_on_windows_and_has_a_content_only_mode(self) -> None:
+        manifest = self.tmp / "M.csv"
+        manifest.write_text(f"path,sha256\nS.CSV,{sha(self.small)}\nelsewhere/copy.csv,{sha(self.big)}\n",
+                            encoding="utf-8")
+        rep = check_manifest(self.latest(), manifest, "data", fold=True)
+        self.assertEqual((rep.match, rep.missing), (["data/S.CSV"], ["data/elsewhere/copy.csv"]))
+        rep = check_manifest({"files": {}}, manifest, "x", vault=self.open_vault())
+        self.assertTrue(rep.ok)
+        self.assertEqual(len(rep.match), 2)
+
+
+class HashCacheTest(VaultCase):
+    def test_a_stale_cached_sha_is_dropped_so_the_next_run_stores_the_new_content(self) -> None:
+        f = self.write("big.bin", b"A" * (SMALL * 2))
+        self.run_backup()
+        st = f.stat()
+        f.write_bytes(b"B" * (SMALL * 2))  # same size, and the old time put back (a fetcher's Last-Modified)
+        os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+        other = self.tmp / "drive2"
+        other.mkdir()
+        fresh = init_vault(other, pack_max_object=SMALL, pack_target=TARGET, min_free=0)  # lacks the cached sha
+        res = backup(self.cfg, fresh, now=self.now + 61)
+        self.assertEqual(res.unstable, 1)  # the copy did not hash to the cached sha
+        res = backup(self.cfg, Vault(fresh.path, pack_max_object=SMALL, min_free=0), now=self.now + 122)
+        self.assertEqual(Vault(fresh.path).latest("desktop")["files"]["Data/big.bin"][0], sha(b"B" * (SMALL * 2)))

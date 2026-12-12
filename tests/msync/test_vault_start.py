@@ -10,15 +10,11 @@ from unittest import mock
 
 from machine_sync import __main__ as cli
 from machine_sync import runner, vault_backup
+from machine_sync import vault as vault_mod
 from machine_sync.settings import VAULT_EVERY_H, Settings
 from machine_sync.vault import init_vault
 from machine_sync.vault_backup import backup_command, maybe_start, read_record, status_line, update_record
 from msync.helpers import TempDirCase, two_pcs
-
-
-class NoDrives(list):
-    def __iter__(self):
-        raise AssertionError("the drives were looked at")
 
 
 class StartTest(TempDirCase):
@@ -27,26 +23,29 @@ class StartTest(TempDirCase):
         self.cfg = Settings(home=self.tmp / "pc", machine="desktop", repos=(), plain_roots={"Data": []})
         self.drive = self.tmp / "drive"
         self.drive.mkdir()
-        self.vault = init_vault(self.drive)
-        self.spawned: list[list[str]] = []
+        self.vault = init_vault(self.drive, min_free=0)
+        self.spawned: list[tuple[list[str], str]] = []
         self.now = time.time()
 
     def spawn(self, cmd, cwd) -> None:
-        self.spawned.append(cmd)
+        self.spawned.append((cmd, cwd))
 
-    def start(self, roots=None, spawn=None):
-        return maybe_start(self.cfg, self.now, roots=[self.drive] if roots is None else roots,
-                           spawn=spawn or self.spawn)
+    def start(self, spawn=None):
+        return maybe_start(self.cfg, self.now, spawn=spawn or self.spawn)
 
-    def test_a_pc_without_a_vault_record_looks_at_no_drive(self) -> None:
-        self.assertIsNone(maybe_start(self.cfg, self.now, roots=NoDrives(), spawn=self.spawn))
-        self.assertEqual(self.spawned, [])
+    def test_a_pc_without_a_vault_record_starts_nothing(self) -> None:
+        with mock.patch.object(vault_mod, "drive_roots", side_effect=AssertionError("a drive was looked at")):
+            self.assertIsNone(self.start())
+            update_record(self.cfg, id=self.vault.id)
+            self.start()  # nor does a PC with one: the started process looks for the drive
+        self.assertEqual(len(self.spawned), 1)
 
-    def test_starts_when_due_and_not_again_while_one_may_be_running(self) -> None:
+    def test_starts_when_due_in_machinesync_and_not_again_while_one_may_be_running(self) -> None:
         update_record(self.cfg, id=self.vault.id)
         self.assertIn("started", self.start())
-        self.assertEqual(len(self.spawned), 1)
-        self.assertEqual(self.spawned[0][-5:], ["vault", "backup", "--budget-min", "20", "--quiet"])
+        cmd, cwd = self.spawned[0]
+        self.assertEqual(cmd[-6:], ["vault", "backup", "--budget-min", "20", "--quiet", "--background"])
+        self.assertEqual(cwd, str(self.cfg.sync_dir))  # never the tool's folder, which the self-update renames
         self.now += 60
         self.assertIsNone(self.start())  # just started: the next try waits VAULT_RETRY_MIN
         self.assertEqual(len(self.spawned), 1)
@@ -56,16 +55,6 @@ class StartTest(TempDirCase):
         self.assertIsNone(self.start())
         update_record(self.cfg, last_backup=self.now - (VAULT_EVERY_H + 1) * 3600)
         self.assertIsNotNone(self.start())
-
-    def test_absent_locked_or_broken_vaults_start_nothing_and_never_raise(self) -> None:
-        update_record(self.cfg, id=self.vault.id)
-        self.assertIsNone(self.start(roots=[self.tmp / "nowhere"]))
-        self.vault.lock("laptop")
-        self.assertIsNone(self.start())
-        self.vault.unlock()
-        (self.vault.path / "VAULT.json").write_text("garbage")
-        self.assertIsNone(self.start())
-        self.assertEqual(self.spawned, [])
 
     def test_a_failing_start_is_only_reported(self) -> None:
         update_record(self.cfg, id=self.vault.id)
@@ -77,11 +66,46 @@ class StartTest(TempDirCase):
         (self.cfg.sync_dir / "vault.json").write_text("[not a dict]")
         self.assertIsNone(self.start())
 
-    def test_the_started_command_runs_this_copy_of_the_tool(self) -> None:
-        cmd, cwd = backup_command()
-        probe = cmd[:5] + ["selftest"]  # the same start-up, a harmless command
-        done = subprocess.run(probe, cwd=cwd, capture_output=True, text=True, timeout=300)
+    def test_the_backup_breaks_away_from_the_tasks_job_or_runs_inside_it(self) -> None:
+        calls = []
+
+        def popen(cmd, creationflags=0, **kw):
+            calls.append(creationflags)
+            if creationflags & vault_backup.BREAKAWAY:
+                raise PermissionError(5, "Access is denied")
+            return mock.Mock()
+
+        with mock.patch.object(vault_backup.subprocess, "Popen", popen), \
+                mock.patch.object(vault_backup.sys, "platform", "win32"):
+            vault_backup._spawn(["x"], str(self.tmp))
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[0] & vault_backup.BREAKAWAY)
+        self.assertFalse(calls[1] & vault_backup.BREAKAWAY)
+        for flags in calls:
+            self.assertEqual(flags & 0x208, 0x208)  # detached, its own process group
+            self.assertTrue(flags & vault_backup.BELOW_NORMAL)
+
+    def test_the_started_command_runs_this_copy_of_the_tool_from_machinesync(self) -> None:
+        probe = backup_command()[:5] + ["selftest"]  # the same start-up, a harmless command
+        self.cfg.sync_dir.mkdir(parents=True)
+        done = subprocess.run(probe, cwd=self.cfg.sync_dir, capture_output=True, text=True, timeout=300)
         self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_the_started_backup_ends_quietly_when_the_vault_is_absent_locked_or_broken(self) -> None:
+        def child() -> int:
+            ns = mock.Mock(vcmd="backup", vault=None, budget_min=20, quiet=True, background=False)
+            return vault_backup.vault_main(ns, self.cfg, lambda _line: None, roots=[self.drive])
+
+        update_record(self.cfg, id=self.vault.id)
+        with mock.patch.object(vault_backup, "find_vault", return_value=None):
+            self.assertEqual(child(), 1)
+        self.assertIn("no vault drive", read_record(self.cfg)["last_error"])
+        self.vault.lock("laptop")
+        self.assertEqual(child(), 1)
+        self.assertIn("in use", read_record(self.cfg)["last_error"])
+        self.vault.unlock()
+        (self.vault.path / "VAULT.json").write_text("garbage")
+        self.assertEqual(child(), 1)
 
     def test_status_line_warns_when_no_backup_for_a_week(self) -> None:
         self.assertIsNone(status_line(self.cfg, self.now))
@@ -95,6 +119,12 @@ class StartTest(TempDirCase):
         self.assertNotIn("WARNING", line)
         self.assertIn("WARNING", status_line(self.cfg, self.now + 8 * 86400))
 
+    def test_an_unreadable_record_shows_in_the_status(self) -> None:
+        self.cfg.sync_dir.mkdir(parents=True)
+        (self.cfg.sync_dir / "vault.json").write_text("{torn")
+        self.assertIn("unreadable", status_line(self.cfg, self.now))
+        self.assertIsNone(self.start())
+
 
 class RunnerStartTest(TempDirCase):
     def setUp(self) -> None:
@@ -105,13 +135,14 @@ class RunnerStartTest(TempDirCase):
         return runner.run_once(self.desk, now=datetime.now() + timedelta(minutes=5), procs=[], tasks=[])
 
     def test_a_vault_start_that_raises_never_fails_the_sync_run(self) -> None:
-        with mock.patch.object(runner, "maybe_start_backup", side_effect=RuntimeError("boom")):
+        with mock.patch.object(vault_backup, "maybe_start", side_effect=RuntimeError("boom")), \
+                mock.patch.object(vault_backup, "status_line", side_effect=RuntimeError("boom")):
             text = self.run_pc()
         self.assertIn("Sync status on desktop", text)
 
     def test_the_run_logs_a_started_backup_and_the_status_shows_the_vault(self) -> None:
         update_record(self.desk, id="x", last_backup=time.time() - 3600, last_files=5)
-        with mock.patch.object(runner, "maybe_start_backup", return_value="vault: started a backup to X") as start:
+        with mock.patch.object(vault_backup, "maybe_start", return_value="vault: started a backup") as start:
             text = self.run_pc()
         start.assert_called_once()
         self.assertIn("Vault: last backup", text)
@@ -137,7 +168,8 @@ class CommandsTest(TempDirCase):
     def cmd(self, *args: str) -> int:
         self.said.clear()
         with mock.patch.object(cli.Settings, "real", return_value=self.cfg), \
-                mock.patch.object(cli, "_say", self.said.append):
+                mock.patch.object(cli, "_say", self.said.append), \
+                mock.patch.object(vault_mod.shutil, "disk_usage", return_value=mock.Mock(free=1 << 50)):
             return cli.main(list(args))
 
     def test_init_backup_list_verify_restore_check_manifest(self) -> None:
@@ -165,6 +197,33 @@ class CommandsTest(TempDirCase):
         manifest.write_text("path,sha256\nmissing.csv,00\n")
         self.assertEqual(self.cmd("vault", "--vault", vault_path, "check-manifest", str(manifest),
                                   "--prefix", "Data"), 1)
+
+    def test_restore_git_and_a_content_only_manifest_check(self) -> None:
+        from msync.helpers import _identity, run
+
+        repo = self.data / "proj"
+        repo.mkdir()
+        run(repo, "init", "-b", "main")
+        _identity(repo)
+        (repo / "p.py").write_text("p = 1\n")
+        run(repo, "add", ".")
+        run(repo, "commit", "-m", "only here")
+        update_record(self.cfg, id="old", last_backup=time.time())
+        self.assertEqual(self.cmd("vault", "init", str(self.drive)), 0)
+        self.assertNotIn("last_backup", read_record(self.cfg))  # a new vault starts a new record
+        vault_path = str(self.drive / "MachineSyncVault")
+        self.assertEqual(self.cmd("vault", "--vault", vault_path, "backup"), 0, self.said)
+        out = self.tmp / "proj_restored"
+        self.assertEqual(self.cmd("vault", "--vault", vault_path, "restore-git", "Data/proj", "--to", str(out)), 0,
+                         self.said)
+        self.assertIn("only here", run(out, "log", "--oneline"))
+        self.assertEqual(self.cmd("vault", "--vault", vault_path, "restore-git", "nope", "--to", str(out)), 1)
+        import hashlib
+
+        manifest = self.tmp / "m.csv"
+        manifest.write_text(f"path,sha256\nmoved/elsewhere.csv,{hashlib.sha256(b'2\n').hexdigest()}\n")
+        self.assertEqual(self.cmd("vault", "--vault", vault_path, "check-manifest", str(manifest),
+                                  "--content-only"), 0, self.said)
 
     def test_no_vault_is_an_error_not_a_crash(self) -> None:
         self.assertEqual(self.cmd("vault", "--vault", str(self.tmp / "nothing"), "backup"), 1)

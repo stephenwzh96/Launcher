@@ -1,5 +1,5 @@
 """python -m machine_sync run [--allow-deletes] [--update-frozen] | status | selftest | install --machine NAME |
-vault init|status|backup|verify|list|restore|check-manifest"""
+vault init|status|backup|verify|list|restore|restore-git|check-manifest"""
 from __future__ import annotations
 
 import argparse
@@ -62,7 +62,7 @@ def _dry_run() -> None:
         from .vault import init_vault
         from .vault_backup import backup
 
-        vault = init_vault(Path(tmp) / "drive")  # a temp folder as the vault's drive
+        vault = init_vault(Path(tmp) / "drive", min_free=0)  # a temp folder as the vault's drive
         res = backup(pcs["laptop"], vault, now=now)
         restored = Path(tmp) / "restored"
         if not res.snapshot or not vault.restore(vault.latest("laptop"), "Data", restored).ok \
@@ -99,9 +99,12 @@ def main(argv: list[str] | None = None) -> int:
     ins = sub.add_parser("install", help="install on this PC and register the task")
     ins.add_argument("--machine", required=True, choices=MACHINES)
     ins.add_argument("--no-register", action="store_true")
-    from .vault_backup import add_parser as add_vault_parser
+    try:  # the vault's commands; a fault in its code must never stop the sync's own commands
+        from .vault_backup import add_parser as add_vault_parser
 
-    add_vault_parser(sub)
+        add_vault_parser(sub)
+    except Exception:  # noqa: BLE001 - selftest still imports it and refuses an update that breaks it
+        pass
     a = p.parse_args(argv)
     if a.cmd == "selftest":
         return selftest()

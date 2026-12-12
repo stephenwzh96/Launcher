@@ -51,6 +51,9 @@ VAULT_RETRY_MIN = 30  # ... and no backup was started in the last this many minu
 VAULT_BUDGET_MIN = 20  # the budget of a backup the sync starts
 VAULT_WARN_DAYS = 7  # the status warns when no backup has completed for this long
 VAULT_VERIFY_DAYS, VAULT_VERIFY_SAMPLE = 7, 2.0  # a completed backup re-reads a 2 % sample once a week
+VAULT_KIND = "machine_sync_vault"  # VAULT.json's marker: only a MachineSyncVault folder carrying it is a vault
+VAULT_MIN_FREE = 1 << 30  # a run stops (cleanly) rather than leave the vault's drive with less free space than this
+VAULT_CHAIN_MAX, VAULT_FULL_DAYS = 30, 30  # a repo's bundles: a full one after 30 increments or 30 days
 
 
 def syncthing_folders(home: Path, localappdata: str | Path | None) -> tuple[Path, ...]:
