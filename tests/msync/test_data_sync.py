@@ -604,26 +604,26 @@ class DataSyncTest(TempDirCase):
         note = read_note(self.lap, "laptop")["files"]
         self.assertEqual(sorted(note), ["Trend/data/report.csv"])
 
-    # ---- scratch folders (12 Dec 2026): build_check_*, scratch_evidence, bare repos (*.git)
+    # ---- scratch folders (12 Dec 2026): build_check_*, scratch_evidence (bare repos *.git stay data)
     def test_scratch_folders_are_not_data(self) -> None:
         for rel in ("data/ok.csv", "data/build_check.txt", "data/my_build_check_1/z.csv",
                     "data/scratch_evidence_v2/y.csv", "data/fx/tmp/build_check_20261212/a.csv",
                     "data/a/b/c/d/build_check_x/e/f/deep.csv", "data/scratch_evidence/x.json",
-                    "data/sub/.git/config", "data/sub/something.git/HEAD", "data/sub/something.git/objects/ab/cd",
-                    "scratch_evidence/q.json", "build_check_1/r.csv", "mirror.git/HEAD"):
+                    "data/sub/.git/config", "data/Build_Check_2/b.csv", "data/Scratch_Evidence/c.json",
+                    "scratch_evidence/q.json", "build_check_1/r.csv"):
             self.write(self.lap, rel, "x")
         (self.lap.repo_path("Trend") / ".gitignore").write_text(
-            "data/\n*.log\nscratch_evidence/\nbuild_check_*/\nmirror.git/\n")  # Git lists these folders on their own
+            "data/\n*.log\nscratch_evidence/\nbuild_check_*/\n")  # Git lists these folders on their own
         self.assertEqual(sorted(data_files(self.lap)),
                          ["Trend/data/build_check.txt", "Trend/data/my_build_check_1/z.csv", "Trend/data/ok.csv",
                           "Trend/data/scratch_evidence_v2/y.csv"])
         from machine_sync.data_files import skipped
 
-        for rel in ("MarcoSynegy/data/fx/tmp/build_check_20261212/a.csv", "X/scratch_evidence/a", "X/foo.git/HEAD",
-                    "X/.git/HEAD", "X/Foo.GIT/HEAD", "X/a/b/c/build_check_x/d/e.csv"):
+        for rel in ("MarcoSynegy/data/fx/tmp/build_check_20261212/a.csv", "X/scratch_evidence/a", "X/.git/HEAD",
+                    "X/BUILD_CHECK_1/a", "X/Scratch_Evidence/a", "X/a/b/c/build_check_x/d/e.csv"):
             self.assertTrue(skipped(rel), rel)
         for rel in ("X/build_check.txt", "X/build_check/a.csv", "X/scratch_evidence.json", "X/gitdir/a", "X/foo.git",
-                    "X/my_build_check_1/a.csv"):
+                    "X/my_build_check_1/a.csv", "X/foo.git/HEAD", "X/Foo.GIT/objects/ab/cd"):
             self.assertFalse(skipped(rel), rel)
 
     def test_scratch_folders_in_plain_folders_are_not_data(self) -> None:
@@ -631,11 +631,12 @@ class DataSyncTest(TempDirCase):
 
         cfg = Settings(home=self.tmp / "plain", machine="desktop", repos=(), plain_roots={"MarcoSynegy": []})
         for rel in ("data/fx/tmp/build_check_20261212/a.csv", "data/fx/tmp/kept.csv", "docs/scratch_evidence/e.md",
-                    "repos/foo.git/HEAD"):
+                    "data/fx/raw/oecd/dbn_trees.git/HEAD"):
             p = cfg.home / "MarcoSynegy" / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text("x")
-        self.assertEqual(sorted(data_files(cfg)), ["MarcoSynegy/data/fx/tmp/kept.csv"])
+        self.assertEqual(sorted(data_files(cfg)), ["MarcoSynegy/data/fx/raw/oecd/dbn_trees.git/HEAD",
+                                                   "MarcoSynegy/data/fx/tmp/kept.csv"])
 
     def test_newly_skipped_folders_are_never_deleted_on_the_other_pc(self) -> None:
         """Files synced while the rule did not skip them stay on both PCs: the PC with the new rule drops them from its
@@ -647,7 +648,8 @@ class DataSyncTest(TempDirCase):
         def old_rule(name: str) -> bool:
             return name in df.SKIP_DIRS or name.endswith(".egg-info") or name.lower().endswith(df.TEMP_SUFFIX)
 
-        rels = ("data/fx/tmp/build_check_20261212/a.csv", "data/scratch_evidence/e.json", "data/mirror/foo.git/HEAD")
+        rels = ("data/fx/tmp/build_check_20261212/a.csv", "data/scratch_evidence/e.json",
+                "data/a/b/build_check_x/c.csv")
         with mock.patch.object(df, "_skipped_dir", old_rule):
             for rel in rels:
                 self.write(self.lap, rel, f"scratch {rel}")
@@ -769,3 +771,167 @@ class DataSyncTest(TempDirCase):
             res = self.pc_run(self.desk)
         self.assertEqual(res.taken, 3)
         self.assertEqual(checks, [1, 2, 3, 3])
+
+    def test_bare_repos_stay_data(self) -> None:
+        """Ruling 12 Dec 2026: bare repos (foo.git) under data are raw source history and keep syncing; only a folder
+        named .git is skipped."""
+        for rel in ("data/fx/raw/dbn_trees.git/HEAD", "data/fx/raw/dbn_trees.git/objects/ab/cdef",
+                    "data/sub/.git/HEAD"):
+            self.write(self.lap, rel, "x")
+        self.assertEqual(sorted(data_files(self.lap)), ["Trend/data/fx/raw/dbn_trees.git/HEAD",
+                                                        "Trend/data/fx/raw/dbn_trees.git/objects/ab/cdef"])
+
+    # ---- a run stopped after the import deleted files (review I-1)
+    def _peer_deleted(self, rel: str) -> list:
+        """rel synced, then deleted on the laptop and recorded there; the desktop holds the laptop's note."""
+        self.synced(rel, "v1")
+        self.path(self.lap, rel).unlink()
+        for _ in range(2):
+            self.pc_run(self.lap)
+        self.exchange()
+        raw = read_note(self.lap, "laptop")["files"][f"Trend/{rel}"]
+        self.assertTrue(raw[4])
+        return raw
+
+    def _killed_after_import(self, cfg) -> None:
+        """A run killed after its import, before any save (no checkpoint reached)."""
+        from unittest import mock
+
+        from machine_sync import data_sync as ds
+
+        with mock.patch.object(ds, "refresh_outbox", side_effect=RuntimeError("power cut")):
+            with self.assertRaises(RuntimeError):
+                self.pc_run(cfg)
+
+    def test_unrecorded_deletion_is_recorded_as_the_other_pcs(self) -> None:
+        lap_del = self._peer_deleted("data/x.csv")
+        self._killed_after_import(self.desk)
+        self.assertFalse(self.path(self.desk, "data/x.csv").exists())
+        self.assertFalse(load_state(self.desk)["files"]["Trend/data/x.csv"]["del"])  # deleted, not recorded
+        self.pc_run(self.desk)  # at once: no STABLE_S wait
+        e = load_state(self.desk)["files"]["Trend/data/x.csv"]
+        self.assertEqual([e["h"], e["t"], e["m"], e["vv"], e["del"]], lap_del)
+        self.assertEqual(load_state(self.desk)["deleted_today"]["n"], 1)
+
+    def test_file_recreated_elsewhere_survives_an_unrecorded_deletion(self) -> None:
+        self._peer_deleted("data/x.csv")
+        self._killed_after_import(self.desk)
+        self.write(self.lap, "data/x.csv", "v2 recreated on laptop", age=120)
+        self.pc_run(self.lap)
+        self.exchange()
+        for _ in range(3):
+            self.cycle(self.desk, self.lap)
+        for cfg in (self.desk, self.lap):
+            self.assertEqual(self.read(cfg, "data/x.csv"), "v2 recreated on laptop", cfg.machine)
+            self.assertFalse(load_state(cfg)["files"]["Trend/data/x.csv"]["del"], cfg.machine)
+        self.assertFalse((self.lap.sync_dir / "backup").exists() and any((self.lap.sync_dir / "backup").rglob("x*")))
+
+    def test_interrupted_import_with_deletions_resumes_to_the_same_state(self) -> None:
+        import shutil
+        from unittest import mock
+
+        from machine_sync import data_sync as ds
+        from machine_sync.settings import Settings
+
+        for rel in ("data/gone1.csv", "data/gone2.csv"):
+            self.synced(rel, rel)
+        for rel in ("data/gone1.csv", "data/gone2.csv"):
+            self.path(self.lap, rel).unlink()
+        self.pc_run(self.lap)
+        rels = self._catch_up(4)  # the laptop's second run records the deletions too
+        twin = Settings(home=self.tmp / "desk_twin", machine="desktop", repos=("Trend",), plain_roots={})
+        shutil.copytree(self.desk.home, twin.home)
+        now = self.tick()
+        sync_data(twin, load_state(twin), read_peer_notes(twin), now)
+        real_replace, calls = ds._replace, []
+
+        def power_cut(*a, **k):
+            if len(calls) == 5:  # 4 takes and the first deletion done; checkpoints after the 3rd only
+                raise RuntimeError("power cut")
+            calls.append(a[1])
+            return real_replace(*a, **k)
+
+        with mock.patch.object(ds, "CHECKPOINT_FILES", 3), mock.patch.object(ds, "_replace", power_cut):
+            with self.assertRaises(RuntimeError):
+                sync_data(self.desk, load_state(self.desk), read_peer_notes(self.desk), now)
+        self.assertEqual(sum(not self.path(self.desk, r).exists() for r in ("data/gone1.csv", "data/gone2.csv")), 1)
+        res = sync_data(self.desk, load_state(self.desk), read_peer_notes(self.desk), now)
+        self.assertEqual((res.taken, res.deleted), (0, 1))
+        for rel in rels:
+            self.assertTrue(self.path(self.desk, rel).exists())
+        self.assertEqual(load_state(self.desk), load_state(twin))
+        self.assertEqual(read_note(self.desk, "desktop")["files"], read_note(twin, "desktop")["files"])
+        self.assertEqual(self.outbox_files(self.desk), [])
+
+    def test_failed_checkpoint_does_not_stop_the_import(self) -> None:
+        from unittest import mock
+
+        from machine_sync import data_sync as ds
+
+        rels = self._catch_up(4)
+        real, calls = ds.save_state, []
+
+        def held_open(cfg, state):
+            calls.append(1)
+            if len(calls) == 1:
+                raise PermissionError(13, "held open by another process")
+            real(cfg, state)
+
+        with mock.patch.object(ds, "CHECKPOINT_FILES", 2), mock.patch.object(ds, "save_state", held_open):
+            res = self.pc_run(self.desk)
+        self.assertEqual(res.taken, 4)
+        self.assertTrue(all(self.path(self.desk, r).exists() for r in rels))
+        self.assertTrue(all(f"Trend/{r}" in load_state(self.desk)["files"] for r in rels))
+        self.assertTrue(any("progress save failed" in s for s in res.skipped), res.skipped)
+
+    def test_state_is_on_disk_before_it_replaces_the_old(self) -> None:
+        from unittest import mock
+
+        from machine_sync import data_sync as ds
+
+        events = []
+        real_fsync, real_replace = os.fsync, os.replace
+        with mock.patch.object(ds.os, "fsync", side_effect=lambda fd: (events.append("fsync"), real_fsync(fd))), \
+                mock.patch.object(ds.os, "replace", side_effect=lambda a, b: (events.append("replace"),
+                                                                              real_replace(a, b))):
+            ds.save_state(self.desk, load_state(self.desk))
+        self.assertEqual(events, ["fsync", "replace"])
+
+    # ---- _unrecorded_take (review M-3)
+    def test_first_run_identical_copy_is_the_peers_version(self) -> None:
+        self.write(self.lap, "data/f.csv", "same", age=900)
+        self.pc_run(self.lap)
+        self.exchange()
+        src, dst = self.path(self.lap, "data/f.csv"), self.path(self.desk, "data/f.csv")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(src.read_bytes())
+        st = src.stat()
+        os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.pc_run(self.desk)
+        e = load_state(self.desk)["files"]["Trend/data/f.csv"]
+        self.assertEqual(e["vv"], read_note(self.lap, "laptop")["files"]["Trend/data/f.csv"][3])
+        self.assertEqual(self.outbox_files(self.desk), [])
+
+    def test_restored_older_version_is_a_change_made_here(self) -> None:
+        """Regression guard: restoring v1 (its bytes and write time) after taking v2 is a change made here."""
+        p = self.write(self.lap, "data/r.csv", "v1", age=3000)
+        v1 = p.stat().st_mtime_ns
+        self.cycle(self.lap, self.desk)
+        self.write(self.lap, "data/r.csv", "v2", age=900)
+        self.cycle(self.lap, self.desk)
+        self.assertEqual(self.read(self.desk, "data/r.csv"), "v2")
+        d = self.path(self.desk, "data/r.csv")
+        d.write_text("v1")
+        os.utime(d, ns=(v1, v1))
+        for _ in range(2):
+            self.cycle(self.desk, self.lap)
+        self.assertEqual(self.read(self.lap, "data/r.csv"), "v1")
+        self.assertIn("desktop", load_state(self.desk)["files"]["Trend/data/r.csv"]["vv"])
+
+    def test_unrecorded_take_ignores_unreadable_entries(self) -> None:
+        from machine_sync.data_sync import _unrecorded_take
+
+        good = {"h": "abc", "t": 100.0, "m": "laptop", "vv": {"laptop": 100.0}, "del": False}
+        bad = {"h": "abc", "t": 100.0, "m": "vps", "vv": {"vps": "not a stamp"}, "del": False}
+        self.assertIs(_unrecorded_take(None, "abc", 100.0, [good, bad]), good)
+        self.assertIs(_unrecorded_take(None, "abc", 100.0, [bad, good]), good)

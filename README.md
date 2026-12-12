@@ -222,10 +222,11 @@ quiet for 6 hours). A PC that has never written a note (the VPS, until it is ins
     so a clock that is off does not decide; the status warns when the two clocks differ by more than 30 s); a file
     changed on both, and every deletion, is kept in `C:\Users\User\MachineSync\backup\<date>` for 60 days.
     Not data (`machine_sync/data_files.py`): secrets, logs, virtual environments and caches, files still being
-    written (`.staging`, `.tmp`, `.part`), and scratch folders: `build_check_*`, `scratch_evidence` and bare Git repos
-    (`*.git`). A path a new rule skips is dropped from the state without a deletion: copies already on other PCs stay.
+    written (`.staging`, `.tmp`, `.part`), and scratch folders `build_check_*` and `scratch_evidence` (any case). Bare
+    Git repos (`foo.git`, e.g. raw source history under `data/fx/raw`) are data; only `.git` folders are skipped. A
+    path a new rule skips is dropped from the state without a deletion: copies already on other PCs stay.
     A long catch-up saves `MachineSync\state.json` every 2,000 files or 5 minutes (`settings.CHECKPOINT_FILES`,
-    `CHECKPOINT_S`), so a run stopped halfway keeps what it took and the next run takes only the rest.
+    `CHECKPOINT_S`), so a run stopped halfway keeps what it took and deleted, and the next run does only the rest.
   - trading safety: while a daily task runs (started from the launcher or from a terminal), nothing in Trend or
     IBKR changes on that PC; on the PC that holds the day's claim, their code stays fixed until 09:00 the next day.
 - **Status:** `C:\Users\User\MachineSync\sync_status.txt` (log: `sync.log`). It names the other PC's last run,

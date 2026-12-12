@@ -49,7 +49,10 @@ class ImportResult:
 def _write_json(path: Path, doc: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".msync-tmp")
-    tmp.write_text(json.dumps(doc, separators=(",", ":"), sort_keys=True), encoding="utf-8")
+    with tmp.open("w", encoding="utf-8") as f:
+        f.write(json.dumps(doc, separators=(",", ":"), sort_keys=True))
+        f.flush()
+        os.fsync(f.fileno())  # on disk before the rename: a power cut never leaves an empty state.json
     os.replace(tmp, path)
 
 
@@ -80,12 +83,18 @@ class Checkpoint:
 
     def __init__(self, cfg: Settings, state: dict) -> None:
         self.cfg, self.state = cfg, state
-        self.count, self.since, self.saves = 0, time.monotonic(), 0
+        self.count, self.since, self.saves, self.failed = 0, time.monotonic(), 0, 0
 
     def __call__(self) -> None:
         self.count += 1
         if self.count >= CHECKPOINT_FILES or time.monotonic() - self.since >= CHECKPOINT_S:
-            save_state(self.cfg, self.state)
+            try:
+                save_state(self.cfg, self.state)
+            except OSError as err:  # state.json held open (a virus scan): the import goes on, the next file retries
+                self.failed += 1
+                if self.failed == 1:
+                    self.state["errors"].append(f"state.json: a progress save failed, retrying ({err.strerror or err})")
+                return
             self.count, self.since, self.saves = 0, time.monotonic(), self.saves + 1
 
 
@@ -282,10 +291,25 @@ def _unrecorded_take(e: dict | None, h: str, mtime: float, versions: list[dict])
         try:
             if p["del"] or p["h"] != h or abs(mtime - float(p["t"])) > 0.01 or (e is not None and not _newer(p, e)):
                 continue
+            if not all(isinstance(v, (int, float)) for v in p["vv"].values()):
+                continue
+            if best is None or _newer(p, best):
+                best = p
         except (TypeError, ValueError, AttributeError):  # an entry this tool cannot read: never a match
             continue
-        if best is None or _newer(p, best):
-            best = p
+    return best
+
+
+def _newest_peer(e: dict, versions: list[dict]) -> dict | None:
+    """The newest version another PC lists that is newer than this PC's e (None: none). Unreadable entries never
+    count."""
+    best = None
+    for p in versions:
+        try:
+            if _newer(p, e) and (best is None or _newer(p, best)):
+                best = p
+        except (TypeError, ValueError, AttributeError):
+            continue
     return best
 
 
@@ -345,6 +369,23 @@ def scan(cfg: Settings, state: dict, now: float, frozen_repos: set[str] = frozen
         if (cfg.home / rel).exists():
             del entries[rel]  # still here but no longer data (now tracked or excluded)
             missing.pop(rel, None)
+            continue
+        if newer := _newest_peer(e, peer_versions.get(rel, [])):
+            # gone here while another PC lists a newer version, which this PC never had: never a deletion of its own.
+            # A newer deletion: this PC's import applied it in a run stopped before the state recorded it (or it was
+            # deleted here too): recorded as that PC's deletion, as the import would have. A newer live version: the
+            # file was removed here before it arrived (the import applied an older deletion in a stopped run, or it
+            # was deleted here meanwhile); recorded as gone at this PC's old version, so the newer one is taken.
+            missing.pop(rel, None)
+            if newer["del"]:
+                entries[rel] = {"h": None, "t": newer["t"], "m": newer["m"], "vv": dict(newer["vv"]), "del": True,
+                                "size": 0, "mt": 0}
+                day = datetime.fromtimestamp(now).strftime("%Y-%m-%d")  # the day's brake counts it
+                record = state.get("deleted_today") or {}
+                done = int(record.get("n") or 0) if record.get("day") == day else 0
+                state["deleted_today"] = {"day": day, "n": done + 1}
+            else:
+                entries[rel] = {**e, "h": None, "del": True, "size": 0, "mt": 0}
             continue
         first = missing.setdefault(rel, now)
         if now - first < STABLE_S or first == now:
@@ -793,8 +834,8 @@ def sync_data(cfg: Settings, state: dict, peer_notes: dict[str, dict | None], no
               frozen_repos: set[str] = frozenset(), allow_deletes: bool = False,
               note_extra: dict | None = None) -> ImportResult:
     """Scan, import the other PCs' newer versions, refresh this PC's outbox, then write the note (files first, then
-    the note that names them) and the state. A long import also saves the state as it goes (Checkpoint). peer_notes: every other PC's note (read_peer_notes; None for one not
-    there yet or not to be followed)."""
+    the note that names them) and the state. A long import also saves the state as it goes (Checkpoint). peer_notes:
+    every other PC's note (read_peer_notes; None for one not there yet or not to be followed)."""
     seen = peers_seen(state)
     for machine, note in peer_notes.items():
         if note is not None:

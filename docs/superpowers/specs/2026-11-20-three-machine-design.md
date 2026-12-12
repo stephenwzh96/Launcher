@@ -67,16 +67,21 @@ These take precedence over the sections below.
 - Tests: `tests/msync/test_three_machines.py` (13) and `tests/test_auto_start.py` (17), plus two in
   `tests/test_start_checks.py`.
 - 12 Dec 2026:
-  - **Scratch folders are not data** (`data_files._skipped_dir`): `build_check_*` (prefix), `scratch_evidence`
-    (exact) and any folder ending in `.git` (bare repos; `.git` itself as before). Copies already synced become "no
-    longer data": `scan` drops them from the state and the note, never as a deletion, so no PC deletes or backs
-    them up, whichever PC upgrades first (`test_newly_skipped_folders_are_never_deleted_on_the_other_pc`).
+  - **Scratch folders are not data** (`data_files._skipped_dir`): `build_check_*` (prefix) and `scratch_evidence`
+    (exact), both in any case. Copies already synced become "no longer data": `scan` drops them from the state and
+    the note, never as a deletion, so no PC deletes or backs them up, whichever PC upgrades first
+    (`test_newly_skipped_folders_are_never_deleted_on_the_other_pc`). Bare Git repos (`foo.git`) stay data by
+    ruling: the ones under MarcoSynegy `data/fx/raw` are raw source history; only `.git` folders are skipped.
   - **The import saves its progress** (`data_sync.Checkpoint`): state.json every `CHECKPOINT_FILES` (2,000) files
     written or `CHECKPOINT_S` (300 s), whichever comes first, right after each file is recorded, so a saved state
     lists only files on disk; the note is still written only at the end. A file the stopped run wrote after its last
     save is recognised by the next scan as the other PC's version it is a copy of (same content and write time,
     newer than this PC's: `_unrecorded_take`), not as a change made here, so it is not sent back
-    (`test_interrupted_import_resumes_and_loses_nothing`).
+    (`test_interrupted_import_resumes_and_loses_nothing`). Likewise a file missing here while another PC lists a
+    newer version this PC never had is never this PC's own deletion (`_newest_peer`): a newer deletion is recorded
+    as that PC's (the stopped import applied it; counted in the day's brake), and a newer live version is taken (a
+    file the other PC re-created is not deleted there). A failed progress save is reported and retried, not fatal;
+    every state and note write is flushed to disk (fsync) before it replaces the old file. Review I-1, M-1..M-4.
 
 ---
 
