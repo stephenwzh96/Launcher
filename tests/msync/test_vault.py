@@ -30,6 +30,37 @@ class MediaError(OSError):
     winerror = 23
 
 
+class _SectorReader:
+    """An open file with one bad 4 KiB sector at `bad`: any read touching it fails with ERROR_CRC, every time."""
+    def __init__(self, raw, bad: int) -> None:
+        self.raw, self.bad = raw, bad
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a) -> None:
+        self.raw.close()
+
+    def fileno(self) -> int:
+        return self.raw.fileno()
+
+    def seek(self, pos: int) -> None:
+        self.raw.seek(pos)
+
+    def read(self, n: int) -> bytes:
+        pos = self.raw.tell()
+        if pos < self.bad + 4096 and pos + n > self.bad:
+            raise MediaError(22, "Data error (cyclic redundancy check)")
+        return self.raw.read(n)
+
+
+def bad_sector_at(bad: int):
+    """Path.open hands out files with a bad sector at offset `bad` (what the salvage reads through)."""
+    real_open = Path.open
+    return mock.patch.object(Path, "open", autospec=True,
+                             side_effect=lambda p, *a, **kw: _SectorReader(real_open(p, *a, **kw), bad))
+
+
 class _BadSector(io.BytesIO):
     """An open file whose reads meet a bad sector."""
     def read(self, *_a) -> bytes:
@@ -48,6 +79,9 @@ def rot_member(pack: Path, member: str) -> None:
 class VaultCase(TempDirCase):
     def setUp(self) -> None:
         super().setUp()
+        pause = mock.patch.object(vault_mod, "MEDIA_RETRY_S", 0)
+        pause.start()
+        self.addCleanup(pause.stop)
         self.cfg = Settings(home=self.tmp / "pc", machine="desktop", repos=(), plain_roots={"Data": []})
         self.drive = self.tmp / "drive"
         self.drive.mkdir()
@@ -671,16 +705,18 @@ class RepairTest(VaultCase):
         with mock.patch.object(vault_mod, "_member_problems", side_effect=problems):
             res = self.run_backup()
         self.assertTrue(res.complete, res.error)
-        self.assertIn("could not read 1", res.verify)
+        self.assertIn("skipped 1 item(s)", res.verify)
         rec = vault_backup.read_record(self.cfg)
         self.assertTrue(rec["last_verify_ok"])
-        self.assertIn("in use", rec["last_verify_error"])
-        self.assertIn("sample check could not run: ", vault_backup.status_line(self.cfg, self.now))
+        self.assertIn("in use", rec["last_verify_skipped"])
+        line = vault_backup.status_line(self.cfg, self.now)
+        self.assertIn("sample check skipped 1 item(s): pack ", line)
+        self.assertNotIn("could not run", line)
         self.assertEqual(list(self.vault.path.rglob("*.bad")), [])
         vault_backup.update_record(self.cfg, last_verify=None)
         self.run_backup()  # a clean check clears it
-        self.assertIsNone(vault_backup.read_record(self.cfg)["last_verify_error"])
-        self.assertNotIn("could not run", vault_backup.status_line(self.cfg, self.now))
+        self.assertIsNone(vault_backup.read_record(self.cfg)["last_verify_skipped"])
+        self.assertNotIn("sample check", vault_backup.status_line(self.cfg, self.now))
 
     def test_a_sample_check_that_cannot_start_is_recorded(self) -> None:
         self.write("a.csv", "a" * 100)
@@ -728,6 +764,57 @@ class RepairTest(VaultCase):
         v.load_index()
         self.assertEqual(v.packed[sha(b"a" * 100)], newer.name[:-4])
         self.old_a_restores()
+
+    def test_a_media_error_that_passes_on_the_retry_is_not_damage(self) -> None:
+        pack = self.two_files_one_deleted()
+        real_open = zipfile.ZipFile.open
+        failed = []
+
+        def open_(zf, name, *args, **kw):
+            if not failed:  # one USB glitch, then the read works
+                failed.append(name)
+                raise MediaError(22, "Data error (cyclic redundancy check)")
+            return real_open(zf, name, *args, **kw)
+
+        v = self.open_vault()
+        with mock.patch.object(zipfile.ZipFile, "open", autospec=True, side_effect=open_):
+            with v.holding_lock("desktop"):
+                rep = v.verify()
+        self.assertTrue(failed)
+        self.assertTrue(rep.ok, rep.errors)
+        self.assertEqual(rep.quarantined, [])
+        self.assertTrue(pack.exists())
+
+    def test_a_bad_sector_costs_only_its_own_4k(self) -> None:
+        bad = 20 * 1024  # a bad sector 20 KB into the pack
+        f = self.tmp / "pack.bin"
+        f.write_bytes(bytes(range(256)) * 400)  # 102,400 bytes, under one MB read
+        with bad_sector_at(bad):
+            got = vault_mod._read_around_damage(f)
+        want = bytearray(f.read_bytes())
+        want[bad:bad + 4096] = bytes(4096)
+        self.assertEqual(got, bytes(want))
+
+    def test_a_bad_sector_in_a_torn_pack_spares_members_outside_it(self) -> None:
+        v = Vault(self.vault.path, pack_max_object=SMALL, pack_target=1 << 20, min_free=0)
+        with v.holding_lock("desktop"):
+            for _ in range(16):  # sixteen small objects that do not compress: about four sectors, one pack
+                data = os.urandom(990)
+                v.put_bytes(sha(data), data)
+            v.seal()
+        (pack,) = (self.vault.path / "packs").glob("*.zip")
+        with zipfile.ZipFile(pack) as zf:
+            infos = sorted(zf.infolist(), key=lambda i: i.header_offset)
+        raw = pack.read_bytes()
+        pack.write_bytes(raw[:infos[-1].header_offset + 40])  # the directory torn off, the last member cut
+        bad = 4096  # the second sector goes bad
+        with bad_sector_at(bad):
+            kept = dict(vault_mod._intact_members(pack))
+        ends = [i.header_offset for i in infos[1:]] + [len(raw)]
+        lost = {i.filename for i, end in zip(infos, ends) if i.header_offset < bad + 4096 and end > bad}
+        lost.add(infos[-1].filename)
+        self.assertEqual(set(kept), {i.filename for i in infos} - lost)
+        self.assertGreaterEqual(len(kept), 10)  # the 1 MB read would have lost all sixteen
 
     def test_a_damaged_newest_snapshot_falls_back_to_the_one_before(self) -> None:
         self.write("a.csv", "1\n")

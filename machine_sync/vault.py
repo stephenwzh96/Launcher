@@ -48,9 +48,25 @@ DAMAGE = (zipfile.BadZipFile, zlib.error, EOFError, KeyError)
 MEDIA_ERRORS = (23, 1392)  # Windows: ERROR_CRC (a bad sector, "data error") and ERROR_FILE_CORRUPT: damage too
 
 
+MEDIA_RETRY_S = 0.5  # a media error is read again once after this pause: a USB glitch can show as ERROR_CRC too
+SECTOR = 4096  # a read that fails for damage is retried sector by sector, so one bad sector costs only itself
+
+
 def is_damage(err: BaseException) -> bool:
     """`err` is evidence that what was read is damaged (not a passing drive trouble)."""
     return isinstance(err, DAMAGE) or getattr(err, "winerror", None) in MEDIA_ERRORS
+
+
+def _media_retry(read: Callable[[], object]):
+    """read(), once more after a short pause when it fails with a Windows media error: only an error that repeats
+    counts as damage."""
+    try:
+        return read()
+    except OSError as err:
+        if getattr(err, "winerror", None) not in MEDIA_ERRORS:
+            raise
+        time.sleep(MEDIA_RETRY_S)
+        return read()
 LOCK_GRACE_S = 60  # a lock file this young whose content cannot be read is still being written
 README = """MachineSync vault: an offline backup of the PCs' data files and Git history (written by machine_sync).
 
@@ -309,26 +325,32 @@ def _member_problems(path: Path, shas: list[str] | None = None,
     OSError (the drive) is raised."""
     problems, checked, nbytes = [], 0, 0
     try:
-        zf = zipfile.ZipFile(path)
+        zf = _media_retry(lambda: zipfile.ZipFile(path))
     except (zipfile.BadZipFile, OSError) as err:
         if not is_damage(err):
             raise
         return [f"its ZIP directory is unreadable ({err})"], 0, 0
+
+    def hash_member(name: str) -> tuple[object, int]:
+        h, n = hashlib.sha256(), 0
+        with zf.open(name) as f:
+            for chunk in iter(lambda: f.read(CHUNK), b""):
+                h.update(chunk)
+                n += len(chunk)
+        return h, n
+
     with zf:
         for sha in shas if shas is not None else zf.namelist():
             if not chosen():
                 continue
             try:
-                h = hashlib.sha256()
-                with zf.open(sha) as f:
-                    for chunk in iter(lambda: f.read(CHUNK), b""):
-                        h.update(chunk)
-                        nbytes += len(chunk)
+                h, n = _media_retry(lambda: hash_member(sha))
             except (*DAMAGE, OSError) as err:
                 if not is_damage(err):
                     raise
                 problems.append(f"{sha[:12]} unreadable ({type(err).__name__}: {err})")
                 continue
+            nbytes += n
             checked += 1
             if h.hexdigest() != sha:
                 problems.append(f"{sha[:12]} does not match its sha256")
@@ -357,20 +379,33 @@ def _scan_local(raw: bytes) -> Iterator[tuple[str, bytes]]:
 
 
 def _read_around_damage(path: Path) -> bytes:
-    """A file's bytes, with any MB that cannot be read for damage (a bad sector) filled with zeros: the members there
-    then fail their sha256 and are not kept."""
+    """A file's bytes, with any 4 KiB sector that cannot be read for damage (a bad sector, failing twice) filled with
+    zeros: only the members on it then fail their sha256 and are not kept."""
     out = bytearray()
     with path.open("rb") as f:
         size = os.fstat(f.fileno()).st_size
+
+        def read_at(pos: int, n: int) -> bytes:
+            f.seek(pos)
+            return f.read(n)
+
         while len(out) < size:
-            f.seek(len(out))
             want = min(CHUNK, size - len(out))
             try:
-                chunk = f.read(want)
+                chunk = read_at(len(out), want)
             except OSError as err:
                 if not is_damage(err):
                     raise
-                chunk = bytes(want)
+                chunk = bytearray()
+                start = len(out)
+                while len(chunk) < want:  # sector by sector: zero only what still fails
+                    pos, n = start + len(chunk), min(SECTOR, want - len(chunk))
+                    try:
+                        chunk += _media_retry(lambda: read_at(pos, n)) or bytes(n)
+                    except OSError as err2:
+                        if not is_damage(err2):
+                            raise
+                        chunk += bytes(n)
             if not chunk:
                 break
             out += chunk
@@ -380,7 +415,7 @@ def _read_around_damage(path: Path) -> bytes:
 def _intact_members(path: Path) -> Iterator[tuple[str, bytes]]:
     """(sha256, bytes) of every member of a damaged pack that still checks out."""
     try:
-        zf = zipfile.ZipFile(path)
+        zf = _media_retry(lambda: zipfile.ZipFile(path))
     except (zipfile.BadZipFile, OSError) as err:
         if not is_damage(err):
             raise
@@ -389,7 +424,7 @@ def _intact_members(path: Path) -> Iterator[tuple[str, bytes]]:
     with zf:
         for sha in zf.namelist():
             try:
-                data = zf.read(sha)
+                data = _media_retry(lambda: zf.read(sha))
             except (*DAMAGE, OSError) as err:
                 if not is_damage(err):
                     raise
@@ -602,7 +637,7 @@ class Vault:
                 continue
             self._index_dirty = True
             try:
-                with zipfile.ZipFile(path) as zf:
+                with _media_retry(lambda: zipfile.ZipFile(path)) as zf:
                     packs[pack_id] = {"size": size, "objects": zf.namelist()}
             except (zipfile.BadZipFile, OSError) as err:  # a plain OSError is the drive's: raised, nothing renamed
                 if not is_damage(err):
@@ -881,17 +916,20 @@ class Vault:
 
     def _hash_object(self, sha: str) -> tuple[str, int]:
         """The object's sha256 and size; "" for the sha when a read fails for damage (a bad sector)."""
-        h, n = hashlib.sha256(), 0
-        with self.open_object(sha) as f:
-            try:
+        def read() -> tuple[str, int]:
+            h, n = hashlib.sha256(), 0
+            with self.open_object(sha) as f:
                 for chunk in iter(lambda: f.read(CHUNK), b""):
                     h.update(chunk)
                     n += len(chunk)
-            except OSError as err:
-                if not is_damage(err):
-                    raise
-                return "", n
-        return h.hexdigest(), n
+            return h.hexdigest(), n
+
+        try:
+            return _media_retry(read)
+        except OSError as err:
+            if not is_damage(err):
+                raise
+            return "", 0
 
     def verify(self, sample_pct: float | None = None, seed: int | None = None, deadline: float | None = None,
                clock: Callable[[], float] = time.monotonic, since: float | None = None) -> VerifyReport:

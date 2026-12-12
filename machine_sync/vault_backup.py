@@ -540,11 +540,18 @@ def _maybe_verify(cfg: Settings, vault: Vault, now: float, res: BackupResult, de
         return
     res.verify = (f"sample check: {rep.objects} objects ok" if rep.ok
                   else f"sample check FAILED: {'; '.join(rep.errors[:3])}")
-    unread = "; ".join(rep.unread[:3]) or None  # skipped for a drive error: shown, and sampled again next time
-    if unread:
-        res.verify += f"; could not read {len(rep.unread)}: {unread}"
+    skipped = _skipped(rep)  # left as is for a drive error: shown, and read again by the next check
+    if skipped:
+        res.verify += f"; skipped {skipped}"
     update_record(cfg, last_verify=now, last_verify_ok=rep.ok, last_verify_errors=rep.errors[:20],
-                  last_verify_error=unread)
+                  last_verify_skipped=skipped, last_verify_error=None)
+
+
+def _skipped(rep) -> str | None:
+    """"N item(s): <first reasons>" for what a check could not read, or None."""
+    if not rep.unread:
+        return None
+    return f"{len(rep.unread)} item(s): {'; '.join(rep.unread[:3])}"
 
 
 # ----------------------------------------------------------------- the sync's automatic start
@@ -637,6 +644,8 @@ def status_line(cfg: Settings, now: float) -> str | None:
         line += "; the last sample check FAILED (run: vault verify)"
     if rec.get("last_verify_error"):
         line += f"; sample check could not run: {rec['last_verify_error']}"
+    elif rec.get("last_verify_skipped"):
+        line += f"; sample check skipped {rec['last_verify_skipped']}"
     return line
 
 
@@ -730,7 +739,7 @@ def vault_main(a, cfg: Settings, say: Callable[[str], None], roots: list[Path] |
                 say(f"  could not read (a drive error, left as is): {u}")
             if a.sample is None or not rep.ok:
                 update_record(cfg, last_verify=time.time(), last_verify_ok=rep.ok, last_verify_errors=rep.errors[:20],
-                              last_verify_error="; ".join(rep.unread[:3]) or None)
+                              last_verify_skipped=_skipped(rep), last_verify_error=None)
             return 0 if rep.ok and not rep.unread else 1
         if a.vcmd == "list":
             snap = vault.find_snapshot(a.snapshot, cfg.machine)
