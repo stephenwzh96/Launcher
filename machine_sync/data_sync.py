@@ -280,7 +280,10 @@ def scan(cfg: Settings, state: dict, now: float, frozen_repos: set[str] = frozen
         if e and not e["del"] and e["h"] == h:
             e["size"], e["mt"] = st.st_size, st.st_mtime_ns
             continue
-        stamp = min(st.st_mtime, now) if e is None else now  # first sight: its own time; any later change: now
+        # a change's time is when the file was written (never ahead of now), not when a scan first saw it: on 12 Dec
+        # 2026 a PC that scanned its 8 Dec export late stamped it 11 Dec 23:44 and it won the clash over the 11 Dec export.
+        # _bump keeps this PC's own entry rising, so a copy put back with an old time still replaces what it was made from.
+        stamp = min(st.st_mtime, now)
         vv = _bump(e["vv"] if e else {}, cfg.machine, stamp)
         entries[rel] = {"h": h, "t": stamp, "m": cfg.machine, "vv": vv, "del": False,
                         "size": st.st_size, "mt": st.st_mtime_ns}

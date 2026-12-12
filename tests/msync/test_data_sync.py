@@ -139,6 +139,23 @@ class DataSyncTest(TempDirCase):
         self.assertEqual([b.read_text() for b in backups], ["D"])
         self.assertTrue(any(c["path"] == "Trend/data/f.csv" for c in read_note(self.lap, "desktop")["clashes"]))
 
+    def test_clash_goes_to_the_later_written_copy_not_the_later_scan(self) -> None:
+        """12 Dec 2026: the desktop's Trend dashboard export of 8 Dec was first scanned at 23:44 on 11 Dec, after the
+        VPS's export of 11 Dec 14:38. Stamped with the time of the scan, the 8 Dec copy won the clash on every PC and
+        replaced the newer export. A change's stamp is the file's own modified time (never ahead of now)."""
+        self.synced("data/export.json", "v0")
+        self.write(self.desk, "data/export.json", "8 Dec export", age=3 * 86400)  # written days ago, not yet scanned
+        self.write(self.lap, "data/export.json", "11 Dec export", age=600)
+        self.pc_run(self.lap)
+        self.exchange()
+        res = self.pc_run(self.desk)  # its first scan of the old copy comes after the newer one
+        self.exchange()
+        self.pc_run(self.lap)
+        self.assertEqual(self.read(self.desk, "data/export.json"), "11 Dec export")
+        self.assertEqual(self.read(self.lap, "data/export.json"), "11 Dec export")
+        self.assertTrue(any("data/export.json" in c for c in res.clashes), res.clashes)
+        self.assertEqual([b.read_text() for b in (self.desk.sync_dir / "backup").rglob("export.json")], ["8 Dec export"])
+
     def test_deletion_propagates_with_backup(self) -> None:
         self.synced("data/gone.csv", "x")
         self.path(self.lap, "data/gone.csv").unlink()
