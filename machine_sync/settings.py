@@ -32,6 +32,9 @@ BRAKE_MIN, BRAKE_FRACTION = 50, 0.02  # more deletions than max(these) in one ru
 BRAKE_DAY_MIN, BRAKE_DAY_FRACTION = 150, 0.05  # ... and more than max(these) in one day (runs added up)
 TOMBSTONE_DAYS = 30  # a deletion stays in the note at least this long, and until every other PC's note shows it ...
 TOMBSTONE_MAX_DAYS = 90  # ... or this long, whichever comes first
+# a long import (a PC catching up on thousands of files) saves state.json this often, so a run stopped halfway keeps
+# what it already wrote and the next run takes only the rest
+CHECKPOINT_FILES, CHECKPOINT_S = 2000, 300
 BACKUP_DAYS = 60  # backups of clashes and deletions (MachineSync\backup\<date>)
 CLAIM_KEEP_DAYS = 30
 FREEZE_UNTIL_HOUR = 9  # the claim-holding PC's busy repos keep their code until 09:00 the day after the claim

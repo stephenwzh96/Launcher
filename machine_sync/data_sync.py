@@ -13,6 +13,8 @@ import json
 import os
 import shutil
 import stat
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -21,8 +23,8 @@ from . import NOTE_FORMAT
 from .data_files import data_files, hash_file, is_sqlite, skipped, sqlite_open
 from .gitops import git
 from .settings import (BACKUP_DAYS, BRAKE_DAY_FRACTION, BRAKE_DAY_MIN, BRAKE_FRACTION, BRAKE_MIN,
-                       FORGET_AFTER_DAYS, MACHINES, RELAY_AFTER_H, STABLE_S, TOMBSTONE_DAYS, TOMBSTONE_MAX_DAYS,
-                       Settings)
+                       CHECKPOINT_FILES, CHECKPOINT_S, FORGET_AFTER_DAYS, MACHINES, RELAY_AFTER_H, STABLE_S,
+                       TOMBSTONE_DAYS, TOMBSTONE_MAX_DAYS, Settings)
 
 OUTBOX_OWN = {"_state", "_tools", ".stfolder", ".stignore", ".stversions"}  # never data, never removed
 CLASH_KEEP_DAYS = 7
@@ -68,6 +70,23 @@ def load_state(cfg: Settings) -> dict:
 
 def save_state(cfg: Settings, state: dict) -> None:
     _write_json(cfg.sync_dir / "state.json", state)
+
+
+class Checkpoint:
+    """Saves the state during a long import: every CHECKPOINT_FILES files written (taken or deleted) or CHECKPOINT_S
+    seconds, whichever comes first. The import calls it right after it records a file it has written, so a saved state
+    only ever lists what is on disk; a run stopped halfway (the PC shut down mid catch-up) then loses nothing, and the
+    next run's scan finds those files as recorded and takes only the rest. The note is still written only at the end."""
+
+    def __init__(self, cfg: Settings, state: dict) -> None:
+        self.cfg, self.state = cfg, state
+        self.count, self.since, self.saves = 0, time.monotonic(), 0
+
+    def __call__(self) -> None:
+        self.count += 1
+        if self.count >= CHECKPOINT_FILES or time.monotonic() - self.since >= CHECKPOINT_S:
+            save_state(self.cfg, self.state)
+            self.count, self.since, self.saves = 0, time.monotonic(), self.saves + 1
 
 
 def read_note(cfg: Settings, machine: str) -> dict | None:
@@ -253,6 +272,23 @@ def _tombstone_done(e: dict, peer_raws: list, now: float) -> bool:
         return False
 
 
+def _unrecorded_take(e: dict | None, h: str, mtime: float, versions: list[dict]) -> dict | None:
+    """The other PC's version this file is a copy of, taken by an import whose run stopped before the state recorded
+    it (the PC shut down mid catch-up, after the last Checkpoint): the same content and write time (the import copies
+    the write time, and a change's stamp is its file's write time) as a version newer than this PC's. Recorded as that
+    version, so it is not mistaken for a change made here and sent back."""
+    best = None
+    for p in versions:
+        try:
+            if p["del"] or p["h"] != h or abs(mtime - float(p["t"])) > 0.01 or (e is not None and not _newer(p, e)):
+                continue
+        except (TypeError, ValueError, AttributeError):  # an entry this tool cannot read: never a match
+            continue
+        if best is None or _newer(p, best):
+            best = p
+    return best
+
+
 def scan(cfg: Settings, state: dict, now: float, frozen_repos: set[str] = frozenset(),
          peer_notes: dict[str, dict | None] | None = None) -> dict:
     """Record this PC's changes. A file still being written (changed in the last STABLE_S seconds) or unreadable is
@@ -261,6 +297,7 @@ def scan(cfg: Settings, state: dict, now: float, frozen_repos: set[str] = frozen
     files = data_files(cfg)
     readable, unknown = joined_peers(state, peer_notes or {}, now)
     peer_files = [(n.get("files") or {}) for n in readable.values()]
+    peer_versions = _peer_versions(readable)
     entries, unstable, errors, missing = state["files"], [], [], state["missing"]
     for rel, path in files.items():
         missing.pop(rel, None)
@@ -279,6 +316,10 @@ def scan(cfg: Settings, state: dict, now: float, frozen_repos: set[str] = frozen
             continue
         if e and not e["del"] and e["h"] == h:
             e["size"], e["mt"] = st.st_size, st.st_mtime_ns
+            continue
+        if taken := _unrecorded_take(e, h, st.st_mtime, peer_versions.get(rel, [])):
+            entries[rel] = {"h": h, "t": taken["t"], "m": taken["m"], "vv": dict(taken["vv"]), "del": False,
+                            "size": st.st_size, "mt": st.st_mtime_ns}
             continue
         # a change's time is when the file was written (never ahead of now), not when a scan first saw it: on 12 Dec
         # 2026 a PC that scanned its 8 Dec export late stamped it 11 Dec 23:44 and it won the clash over the 11 Dec export.
@@ -466,7 +507,8 @@ def _staged(cfg: Settings, rel: str, p: dict) -> Path | None:
 
 
 def import_from_peers(cfg: Settings, state: dict, peer_notes: dict[str, dict | None], frozen_repos: set[str],
-                      allow_deletes: bool, now: float) -> ImportResult:
+                      allow_deletes: bool, now: float, checkpoint: Callable[[], None] | None = None) -> ImportResult:
+    """checkpoint: called after each file written (taken or deleted) and recorded in the state (Checkpoint)."""
     res = ImportResult()
     entries, unstable = state["files"], set(state["unstable"])
     candidates = []
@@ -544,6 +586,8 @@ def import_from_peers(cfg: Settings, state: dict, peer_notes: dict[str, dict | N
         res.taken += 1
         if clash:
             _record_clash(state, res, rel, p, backup, now)
+        if checkpoint:
+            checkpoint()
     for rel, p, clash in deletes:
         if _changed_since_scan(cfg, rel, entries.get(rel)):
             res.skipped.append(f"{rel}: changed on this PC during this run, next run decides")
@@ -555,8 +599,11 @@ def import_from_peers(cfg: Settings, state: dict, peer_notes: dict[str, dict | N
             continue
         entries[rel] = {"h": None, "t": p["t"], "m": p["m"], "vv": dict(p["vv"]), "del": True, "size": 0, "mt": 0}
         res.deleted += 1
+        state["deleted_today"] = {"day": day, "n": done_today + res.deleted}  # a saved state counts it too
         if clash:
             _record_clash(state, res, rel, p, backup, now)
+        if checkpoint:
+            checkpoint()
     state["deleted_today"] = {"day": day, "n": done_today + res.deleted}  # older tools keep the key as it is
     return res
 
@@ -746,7 +793,7 @@ def sync_data(cfg: Settings, state: dict, peer_notes: dict[str, dict | None], no
               frozen_repos: set[str] = frozenset(), allow_deletes: bool = False,
               note_extra: dict | None = None) -> ImportResult:
     """Scan, import the other PCs' newer versions, refresh this PC's outbox, then write the note (files first, then
-    the note that names them) and the state. peer_notes: every other PC's note (read_peer_notes; None for one not
+    the note that names them) and the state. A long import also saves the state as it goes (Checkpoint). peer_notes: every other PC's note (read_peer_notes; None for one not
     there yet or not to be followed)."""
     seen = peers_seen(state)
     for machine, note in peer_notes.items():
@@ -754,7 +801,7 @@ def sync_data(cfg: Settings, state: dict, peer_notes: dict[str, dict | None], no
             seen[machine] = now  # when each other PC's note was last readable here (joined_peers, forgotten)
     state["peers_seen"] = seen
     scan(cfg, state, now, set(frozen_repos), peer_notes)
-    res = import_from_peers(cfg, state, peer_notes, set(frozen_repos), allow_deletes, now)
+    res = import_from_peers(cfg, state, peer_notes, set(frozen_repos), allow_deletes, now, Checkpoint(cfg, state))
     res.skipped = [*state["errors"], *res.skipped]
     res.exported = refresh_outbox(cfg, state, peer_notes, now)
     _prune(cfg, state, now)

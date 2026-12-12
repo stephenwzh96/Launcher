@@ -66,6 +66,17 @@ These take precedence over the sections below.
     warning behind for the page.
 - Tests: `tests/msync/test_three_machines.py` (13) and `tests/test_auto_start.py` (17), plus two in
   `tests/test_start_checks.py`.
+- 12 Dec 2026:
+  - **Scratch folders are not data** (`data_files._skipped_dir`): `build_check_*` (prefix), `scratch_evidence`
+    (exact) and any folder ending in `.git` (bare repos; `.git` itself as before). Copies already synced become "no
+    longer data": `scan` drops them from the state and the note, never as a deletion, so no PC deletes or backs
+    them up, whichever PC upgrades first (`test_newly_skipped_folders_are_never_deleted_on_the_other_pc`).
+  - **The import saves its progress** (`data_sync.Checkpoint`): state.json every `CHECKPOINT_FILES` (2,000) files
+    written or `CHECKPOINT_S` (300 s), whichever comes first, right after each file is recorded, so a saved state
+    lists only files on disk; the note is still written only at the end. A file the stopped run wrote after its last
+    save is recognised by the next scan as the other PC's version it is a copy of (same content and write time,
+    newer than this PC's: `_unrecorded_take`), not as a change made here, so it is not sent back
+    (`test_interrupted_import_resumes_and_loses_nothing`).
 
 ---
 

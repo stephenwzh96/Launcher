@@ -1,6 +1,7 @@
 """What counts as data: Git-ignored, non-secret files under the repos, plus the plain (non-repo) folders. Same rules
 as the trip sync, plus: PostgreSQL data folders, SQLite side files, lock files, Syncthing conflict copies, and files
-still being written (`.staging` folders, `.tmp`/`.partial`/`.part` files and folders). JPMQS.txt (MarcoSynegy's DataQuery
+still being written (`.staging` folders, `.tmp`/`.partial`/`.part` files and folders), scratch folders
+(`build_check_*`, `scratch_evidence`) and bare Git repos (`*.git` folders). JPMQS.txt (MarcoSynegy's DataQuery
 credentials) is a secret like `.env`: it stays on its PC."""
 from __future__ import annotations
 
@@ -29,8 +30,18 @@ SKIP_FILE = re.compile(r"""(?ix)^(
 )$""")
 
 
+# scratch folders a job leaves behind (12 Dec 2026): build_check_<stamp> (a build's own check copy, e.g.
+# MarcoSynegy/data/fx/tmp/build_check_20261212), scratch_evidence, and bare Git repos (foo.git; .git itself is in
+# SKIP_DIRS). Copies already on other PCs stay where they are: a path that stops being data leaves the state without
+# a deletion (data_sync.scan)
+SKIP_DIR_EXACT = {"scratch_evidence"}
+SKIP_DIR_PREFIX = ("build_check_",)
+SKIP_DIR_SUFFIX = (".git",)
+
+
 def _skipped_dir(name: str) -> bool:
-    return name in SKIP_DIRS or name.endswith(".egg-info") or name.lower().endswith(TEMP_SUFFIX)
+    return (name in SKIP_DIRS or name in SKIP_DIR_EXACT or name.startswith(SKIP_DIR_PREFIX)
+            or name.endswith(".egg-info") or name.lower().endswith(TEMP_SUFFIX + SKIP_DIR_SUFFIX))
 SKIP_SUFFIX = ("config/local.yaml",)
 SQLITE_HEADER = b"SQLite format 3\x00"
 # The one kind of file in a logs folder that is data: Trend's Start of Day record of a day (`data/logs/sod_<t>.json`),
