@@ -110,10 +110,15 @@ object is fsynced before its rename; a `.tmp` left by a pulled drive is deleted 
 derived data and is rebuilt when it disagrees with the packs on disk. A read or write error on the drive stops the
 run (no partial snapshot) and is reported, never retried in a loop. **Self-repair** (review I-2/I-3, R-1/R-2): only
 evidence of damage counts (a bad ZIP directory or CRC, a broken deflate stream, a member cut short, content not
-matching its sha256); any other read error (in use, an I/O error, the drive gone) stops the run with nothing renamed.
+matching its sha256, or Windows' bad-sector errors: winerror 23 data error/CRC and 1392 file corrupt); any other
+read error (in use, an I/O error, the drive gone) stops a backup with nothing renamed, and in a verify leaves that
+pack or object as it is (listed as "could not read") while the check goes on with the rest.
 A damaged pack never costs its intact members: under the lock, every member that still checks out (read from its
 ZIP directory, or from the local headers when the directory is torn) is copied into a new pack, sealed and checked,
-and only then is the old pack renamed `<id>.zip.bad` (kept, never deleted). Only the truly damaged objects go
+and only then is the old pack renamed `<id>.zip.bad` (kept, never deleted). The index is saved before that rename,
+without the old pack and listing it as set aside, so a drive pulled between the two never makes its damaged objects
+count as held again; the next run under the lock finishes the rename. When two packs claim one object (a salvage cut
+short), the newer pack (ids start with their UTC time), checked when it was sealed, is used. Only the truly damaged objects go
 missing, and the next run stores them again if the PC still has them. A damaged large object is renamed
 `<sha>.bad`. A damaged newest snapshot is skipped for the one before it. All of it is logged in `log.txt` and the run
 line. This happens when a backup opens the index, and in a verify that holds the lock (`vault verify --repair`, the
@@ -130,7 +135,9 @@ the lock itself and ends when there is none or it is in use. It is detached, in 
 scheduled task's job when Windows allows it (so it outlives the task), below normal priority, in Windows' background
 (low I/O) mode, with MachineSync as its working folder (never the tool's folder, which the self-update renames). The
 vault's modules are imported lazily by the run and the status, so a fault in them cannot break a sync run. The
-weekly 2 % sample check runs within the run's budget. No new scheduled task. The status
+weekly 2 % sample check runs within the run's budget; when it cannot run, or skips a pack it could not read, the
+reason goes into the PC record and the status line shows "sample check could not run: <reason>" until a clean
+check. No new scheduled task. The status
 text gets one line: last backup (when, files, new content), and a warning when no backup has happened for
 `VAULT_WARN_DAYS` (7), or when `MachineSync\vault.json` exists but cannot be read (automatic runs are then off).
 

@@ -365,6 +365,10 @@ def backup(cfg: Settings, vault: Vault, now: float | None = None, budget_s: floa
             _maybe_verify(cfg, vault, now, res, deadline, clock)
         except (OSError, VaultError) as err:
             res.verify = f"sample check could not run ({err})"
+            try:
+                update_record(cfg, last_verify_error=str(err) or type(err).__name__)
+            except OSError:
+                pass
     res.problems = list(vault.problems)
     _save_cache(cfg, cache)
     try:
@@ -536,7 +540,11 @@ def _maybe_verify(cfg: Settings, vault: Vault, now: float, res: BackupResult, de
         return
     res.verify = (f"sample check: {rep.objects} objects ok" if rep.ok
                   else f"sample check FAILED: {'; '.join(rep.errors[:3])}")
-    update_record(cfg, last_verify=now, last_verify_ok=rep.ok, last_verify_errors=rep.errors[:20])
+    unread = "; ".join(rep.unread[:3]) or None  # skipped for a drive error: shown, and sampled again next time
+    if unread:
+        res.verify += f"; could not read {len(rep.unread)}: {unread}"
+    update_record(cfg, last_verify=now, last_verify_ok=rep.ok, last_verify_errors=rep.errors[:20],
+                  last_verify_error=unread)
 
 
 # ----------------------------------------------------------------- the sync's automatic start
@@ -627,6 +635,8 @@ def status_line(cfg: Settings, now: float) -> str | None:
         line += f"; last run: {rec['last_error']}"
     if rec.get("last_verify_ok") is False:
         line += "; the last sample check FAILED (run: vault verify)"
+    if rec.get("last_verify_error"):
+        line += f"; sample check could not run: {rec['last_verify_error']}"
     return line
 
 
@@ -716,9 +726,12 @@ def vault_main(a, cfg: Settings, say: Callable[[str], None], roots: list[Path] |
                 say(f"  {e}")
             for q in rep.quarantined:
                 say(f"  set aside: {q} (the next backup stores its content again)")
+            for u in rep.unread[:50]:
+                say(f"  could not read (a drive error, left as is): {u}")
             if a.sample is None or not rep.ok:
-                update_record(cfg, last_verify=time.time(), last_verify_ok=rep.ok, last_verify_errors=rep.errors[:20])
-            return 0 if rep.ok else 1
+                update_record(cfg, last_verify=time.time(), last_verify_ok=rep.ok, last_verify_errors=rep.errors[:20],
+                              last_verify_error="; ".join(rep.unread[:3]) or None)
+            return 0 if rep.ok and not rep.unread else 1
         if a.vcmd == "list":
             snap = vault.find_snapshot(a.snapshot, cfg.machine)
             doc = vault.read_snapshot(snap)

@@ -2,6 +2,7 @@
 the index cache, verify, restore, manifests, Git bundles, the lock, and what never reaches the drive."""
 import gzip
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -22,6 +23,17 @@ SMALL, TARGET = 1000, 4000  # objects of 1000 bytes or more are "large"; a pack 
 
 def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+class MediaError(OSError):
+    """What Windows raises for a bad sector (ERROR_CRC)."""
+    winerror = 23
+
+
+class _BadSector(io.BytesIO):
+    """An open file whose reads meet a bad sector."""
+    def read(self, *_a) -> bytes:
+        raise MediaError(22, "The file or directory is corrupted and unreadable")
 
 
 def rot_member(pack: Path, member: str) -> None:
@@ -595,13 +607,127 @@ class RepairTest(VaultCase):
         v = self.open_vault()
         with v.holding_lock("desktop"):
             with mock.patch.object(zipfile.ZipFile, "open", side_effect=OSError(5, "I/O error")):
-                with self.assertRaises(OSError):
-                    v.verify()
+                rep = v.verify()
+            self.assertEqual(len(rep.unread), 1)  # the pack, left as is; the large object was still checked
+            self.assertEqual(rep.objects, 1)
             with mock.patch.object(Vault, "_hash_object", side_effect=OSError(5, "I/O error")):
-                with self.assertRaises(OSError):
-                    v.verify()
+                rep = v.verify()
+            self.assertEqual(len(rep.unread), 1)
+            self.assertTrue(rep.ok)  # not damage
         self.assertEqual(list(self.vault.path.rglob("*.bad")), [])
         self.assertTrue(self.open_vault().verify().ok)
+
+    def test_a_bad_sector_in_a_member_is_damage_and_its_pack_mates_are_kept(self) -> None:
+        pack = self.two_files_one_deleted()
+        bad = sha(b"b" * 100)
+        real_open = zipfile.ZipFile.open
+
+        def open_(zf, name, *args, **kw):
+            if getattr(name, "filename", name) == bad and Path(str(zf.filename)) == pack:
+                raise MediaError(22, "Data error (cyclic redundancy check)")
+            return real_open(zf, name, *args, **kw)
+
+        v = self.open_vault()
+        with mock.patch.object(zipfile.ZipFile, "open", autospec=True, side_effect=open_):
+            with v.holding_lock("desktop"):
+                rep = v.verify()
+        self.assertFalse(rep.ok)
+        self.assertEqual(rep.quarantined, [f"pack {pack.name[:-4]}"])
+        self.assertTrue(pack.with_name(pack.name + ".bad").exists())
+        self.old_a_restores()
+        self.assertEqual(self.run_backup().new_objects, 1)  # b again, from the PC
+        self.assertTrue(self.open_vault().verify().ok)
+
+    def test_a_bad_sector_in_a_large_object_is_damage(self) -> None:
+        self.write("big.bin", os.urandom(SMALL * 2))
+        self.run_backup()
+        v = self.open_vault()
+        v.load_index()
+        (obj,) = v.large
+
+        with mock.patch.object(Vault, "open_object", side_effect=lambda _sha: _BadSector()):
+            with v.holding_lock("desktop"):
+                rep = v.verify()
+        self.assertEqual(rep.quarantined, [f"object {obj[:12]}"])
+        self.assertEqual(self.run_backup().new_objects, 1)
+        self.assertTrue(self.open_vault().verify().ok)
+
+    def test_the_sample_check_goes_past_an_unreadable_pack_and_the_status_says_so(self) -> None:
+        self.write("a.csv", "a" * 100)
+        self.run_backup()
+        (first,) = (self.vault.path / "packs").glob("*.zip")
+        self.write("b.csv", "b" * 100)
+        self.run_backup()
+        self.assertEqual(len(list((self.vault.path / "packs").glob("*.zip"))), 2)
+        real = vault_mod._member_problems
+
+        def problems(path, *a, **kw):
+            if path == first:
+                raise PermissionError(13, "in use")
+            return real(path, *a, **kw)
+
+        vault_backup.update_record(self.cfg, last_verify=None)
+        self.write("c.csv", "c" * 100)
+        with mock.patch.object(vault_mod, "_member_problems", side_effect=problems):
+            res = self.run_backup()
+        self.assertTrue(res.complete, res.error)
+        self.assertIn("could not read 1", res.verify)
+        rec = vault_backup.read_record(self.cfg)
+        self.assertTrue(rec["last_verify_ok"])
+        self.assertIn("in use", rec["last_verify_error"])
+        self.assertIn("sample check could not run: ", vault_backup.status_line(self.cfg, self.now))
+        self.assertEqual(list(self.vault.path.rglob("*.bad")), [])
+        vault_backup.update_record(self.cfg, last_verify=None)
+        self.run_backup()  # a clean check clears it
+        self.assertIsNone(vault_backup.read_record(self.cfg)["last_verify_error"])
+        self.assertNotIn("could not run", vault_backup.status_line(self.cfg, self.now))
+
+    def test_a_sample_check_that_cannot_start_is_recorded(self) -> None:
+        self.write("a.csv", "a" * 100)
+        self.run_backup()
+        vault_backup.update_record(self.cfg, last_verify=None)
+        self.write("b.csv", "b" * 100)
+        with mock.patch.object(Vault, "verify", side_effect=OSError(21, "The device is not ready")):
+            res = self.run_backup()
+        self.assertTrue(res.complete, res.error)
+        self.assertIn("could not run", res.verify)
+        self.assertIn("sample check could not run: ", vault_backup.status_line(self.cfg, self.now))
+        self.assertIn("not ready", vault_backup.status_line(self.cfg, self.now))
+
+    def test_the_index_drops_a_set_aside_pack_before_its_rename(self) -> None:
+        pack = self.two_files_one_deleted()
+        rot_member(pack, sha(b"b" * 100))
+        v = self.open_vault()
+        with mock.patch.object(Vault, "_quarantine", side_effect=OSError(21, "The device is not ready")):
+            with v.holding_lock("desktop"):
+                with self.assertRaises(OSError):
+                    v.verify()
+        self.assertTrue(pack.exists())  # the rename never happened (the drive pulled)
+        doc = json.loads((self.vault.path / "index" / "packs.json").read_text())
+        self.assertNotIn(pack.name[:-4], doc["packs"])
+        self.assertEqual(doc["aside"], [pack.name[:-4]])
+        self.assertEqual(len(doc["packs"]), 1)  # the salvage pack
+        r = self.open_vault()
+        self.assertFalse(r.has(sha(b"b" * 100)))  # the damaged member does not count as held again
+        self.assertTrue(r.has(sha(b"a" * 100)))
+        self.assertTrue(any("set aside" in p for p in r.problems))
+        self.old_a_restores()
+        res = self.run_backup()  # with the lock: the rename is finished, b stored again
+        self.assertEqual(res.new_objects, 1)
+        self.assertTrue(pack.with_name(pack.name + ".bad").exists())
+        self.assertEqual(json.loads((self.vault.path / "index" / "packs.json").read_text())["aside"], [])
+        self.assertTrue(self.open_vault().verify().ok)
+
+    def test_two_packs_holding_one_object_use_the_newer(self) -> None:
+        pack = self.two_files_one_deleted()
+        newer = pack.with_name("z" + pack.name)
+        newer.write_bytes(pack.read_bytes())
+        rot_member(pack, sha(b"a" * 100))  # the older copy is damaged; the newer one is good
+        (self.vault.path / "index" / "packs.json").unlink()
+        v = self.open_vault()
+        v.load_index()
+        self.assertEqual(v.packed[sha(b"a" * 100)], newer.name[:-4])
+        self.old_a_restores()
 
     def test_a_damaged_newest_snapshot_falls_back_to_the_one_before(self) -> None:
         self.write("a.csv", "1\n")

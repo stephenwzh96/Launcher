@@ -45,6 +45,12 @@ ZIP_TIME = (1980, 1, 1, 0, 0, 0)  # members carry no date: an object is its cont
 # stream, a member cut short or missing, or content not matching its sha256. Any other OSError (in use, an I/O
 # error, the drive gone) is the drive's and stops the run with nothing renamed
 DAMAGE = (zipfile.BadZipFile, zlib.error, EOFError, KeyError)
+MEDIA_ERRORS = (23, 1392)  # Windows: ERROR_CRC (a bad sector, "data error") and ERROR_FILE_CORRUPT: damage too
+
+
+def is_damage(err: BaseException) -> bool:
+    """`err` is evidence that what was read is damaged (not a passing drive trouble)."""
+    return isinstance(err, DAMAGE) or getattr(err, "winerror", None) in MEDIA_ERRORS
 LOCK_GRACE_S = 60  # a lock file this young whose content cannot be read is still being written
 README = """MachineSync vault: an offline backup of the PCs' data files and Git history (written by machine_sync).
 
@@ -213,6 +219,7 @@ class VerifyReport:
     snapshots: int = 0
     errors: list[str] = field(default_factory=list)
     quarantined: list[str] = field(default_factory=list)
+    unread: list[str] = field(default_factory=list)  # could not be read for a drive error (not damage): skipped
     stopped: bool = False  # the time budget ran out before the end
 
     @property
@@ -298,11 +305,14 @@ def _deflate_helps(data: bytes) -> bool:
 def _member_problems(path: Path, shas: list[str] | None = None,
                      chosen: Callable[[], bool] = lambda: True) -> tuple[list[str], int, int]:
     """(damage found, members checked, bytes) of a pack: each member read back (CRC) and hashed against its name.
-    Only evidence of damage (DAMAGE, a sha256 mismatch) is reported; an OSError (the drive) is raised."""
+    Only evidence of damage (DAMAGE, a sha256 mismatch, a Windows data/corrupt-file error) is reported; any other
+    OSError (the drive) is raised."""
     problems, checked, nbytes = [], 0, 0
     try:
         zf = zipfile.ZipFile(path)
-    except zipfile.BadZipFile as err:
+    except (zipfile.BadZipFile, OSError) as err:
+        if not is_damage(err):
+            raise
         return [f"its ZIP directory is unreadable ({err})"], 0, 0
     with zf:
         for sha in shas if shas is not None else zf.namelist():
@@ -314,7 +324,9 @@ def _member_problems(path: Path, shas: list[str] | None = None,
                     for chunk in iter(lambda: f.read(CHUNK), b""):
                         h.update(chunk)
                         nbytes += len(chunk)
-            except DAMAGE as err:
+            except (*DAMAGE, OSError) as err:
+                if not is_damage(err):
+                    raise
                 problems.append(f"{sha[:12]} unreadable ({type(err).__name__}: {err})")
                 continue
             checked += 1
@@ -344,18 +356,43 @@ def _scan_local(raw: bytes) -> Iterator[tuple[str, bytes]]:
             yield name, content
 
 
+def _read_around_damage(path: Path) -> bytes:
+    """A file's bytes, with any MB that cannot be read for damage (a bad sector) filled with zeros: the members there
+    then fail their sha256 and are not kept."""
+    out = bytearray()
+    with path.open("rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        while len(out) < size:
+            f.seek(len(out))
+            want = min(CHUNK, size - len(out))
+            try:
+                chunk = f.read(want)
+            except OSError as err:
+                if not is_damage(err):
+                    raise
+                chunk = bytes(want)
+            if not chunk:
+                break
+            out += chunk
+    return bytes(out)
+
+
 def _intact_members(path: Path) -> Iterator[tuple[str, bytes]]:
     """(sha256, bytes) of every member of a damaged pack that still checks out."""
     try:
         zf = zipfile.ZipFile(path)
-    except zipfile.BadZipFile:
-        yield from _scan_local(path.read_bytes())
+    except (zipfile.BadZipFile, OSError) as err:
+        if not is_damage(err):
+            raise
+        yield from _scan_local(_read_around_damage(path))
         return
     with zf:
         for sha in zf.namelist():
             try:
                 data = zf.read(sha)
-            except DAMAGE:
+            except (*DAMAGE, OSError) as err:
+                if not is_damage(err):
+                    raise
                 continue
             if sha256_bytes(data) == sha:
                 yield sha, data
@@ -382,6 +419,7 @@ class Vault:
         self.large: set[str] = set()
         self.problems: list[str] = []  # damaged packs or snapshots met (and, with the lock held, quarantined)
         self._index_packs: dict[str, dict] = {}
+        self._aside: set[str] = set()  # packs set aside whose rename to .bad has not happened yet
         self._index_loaded = False
         self._index_dirty = False
         self._pack: _Pack | None = None
@@ -544,12 +582,19 @@ class Vault:
         try:
             doc = json.loads(self.index_path.read_text(encoding="utf-8"))
             cached = {k: v for k, v in doc["packs"].items() if isinstance(v, dict)}
+            aside = {str(a) for a in doc.get("aside") or []}
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            cached = {}
+            cached, aside = {}, set()
             self._index_dirty = True
         packs: dict[str, dict] = {}
         damaged: list[tuple[str, Path, str]] = []
-        for pack_id, path in sorted(self.pack_files().items()):
+        pending: list[tuple[str, Path]] = []
+        files = self.pack_files()
+        self._aside = {a for a in aside if a in files}  # set aside, its rename to .bad cut short (a pulled drive)
+        for pack_id, path in sorted(files.items()):
+            if pack_id in self._aside:
+                pending.append((pack_id, path))
+                continue
             size = path.stat().st_size
             entry = cached.get(pack_id)
             if entry and entry.get("size") == size and isinstance(entry.get("objects"), list):
@@ -559,11 +604,16 @@ class Vault:
             try:
                 with zipfile.ZipFile(path) as zf:
                     packs[pack_id] = {"size": size, "objects": zf.namelist()}
-            except zipfile.BadZipFile as err:  # an OSError is the drive's: it stops the run, nothing renamed
+            except (zipfile.BadZipFile, OSError) as err:  # a plain OSError is the drive's: raised, nothing renamed
+                if not is_damage(err):
+                    raise
                 damaged.append((pack_id, path, f"its ZIP directory is unreadable ({err})"))
+        if set(cached) - set(packs) or aside != self._aside:
             self._index_dirty = True
         self._index_packs = packs
-        self.packed = {sha: pack_id for pack_id, e in packs.items() for sha in e["objects"]}
+        # an object two packs claim (a salvage cut short): the newest pack (ids start with their UTC time), which
+        # was checked when it was sealed
+        self.packed = {sha: pack_id for pack_id, e in sorted(packs.items()) for sha in e["objects"]}
         self.large = set()
         objects = self.path / "objects"
         if objects.is_dir():
@@ -571,6 +621,13 @@ class Vault:
                 if sub.is_dir():
                     self.large.update(p.name for p in sub.iterdir() if len(p.name) == 64)
         self._index_loaded = True
+        for pack_id, path in pending:
+            if self.locked:
+                self._quarantine(path, "set aside by an earlier run whose rename was cut short")
+                self._aside.discard(pack_id)
+                self._index_dirty = True
+            else:
+                self.problems.append(f"pack {pack_id}: set aside, not yet renamed .bad")
         for pack_id, path, why in damaged:
             if self.locked:
                 self.set_aside_pack(pack_id, path, why)
@@ -589,7 +646,13 @@ class Vault:
             if self.put_bytes(sha, data):
                 kept += 1
         self.seal()
+        # the index (the new pack in, the old one out and listed as set aside) is on the drive before the rename,
+        # so a run stopped between the two never counts the damaged objects as held again
+        self._aside.add(pack_id)
+        self.save_index()
         self._quarantine(path, f"{why}; {kept} intact objects moved to a new pack")
+        self._aside.discard(pack_id)
+        self._index_dirty = True
         self.save_index()
         return kept
 
@@ -597,7 +660,7 @@ class Vault:
         if not self._index_dirty:
             return
         self.index_path.parent.mkdir(exist_ok=True)
-        doc = {"format": VAULT_FORMAT, "packs": self._index_packs}
+        doc = {"format": VAULT_FORMAT, "packs": self._index_packs, "aside": sorted(self._aside)}
         _write_atomic(self.index_path, json.dumps(doc, separators=(",", ":")).encode())
         self._index_dirty = False
 
@@ -817,11 +880,17 @@ class Vault:
             yield f
 
     def _hash_object(self, sha: str) -> tuple[str, int]:
+        """The object's sha256 and size; "" for the sha when a read fails for damage (a bad sector)."""
         h, n = hashlib.sha256(), 0
         with self.open_object(sha) as f:
-            for chunk in iter(lambda: f.read(CHUNK), b""):
-                h.update(chunk)
-                n += len(chunk)
+            try:
+                for chunk in iter(lambda: f.read(CHUNK), b""):
+                    h.update(chunk)
+                    n += len(chunk)
+            except OSError as err:
+                if not is_damage(err):
+                    raise
+                return "", n
         return h.hexdigest(), n
 
     def verify(self, sample_pct: float | None = None, seed: int | None = None, deadline: float | None = None,
@@ -830,7 +899,9 @@ class Vault:
         every object the snapshots name is in the vault: every snapshot, or with `since` only each machine's
         newest and those written after `since`. With the lock held, a damaged pack keeps its intact members in a new
         pack and is set aside, and a damaged large object is set aside; the next backup stores what was lost again.
-        Only evidence of damage counts: an OSError (the drive) is raised. Stops at `deadline` (report.stopped)."""
+        Only evidence of damage counts (a bad ZIP, a wrong sha256, or a Windows data/corrupt-file error): a pack or
+        object that cannot be read for another drive error is left as it is, listed in report.unread, and the check
+        goes on with the rest. Stops at `deadline` (report.stopped)."""
         self.load_index()
         rng = random.Random(seed)
         rep = VerifyReport()
@@ -847,7 +918,11 @@ class Vault:
             if out_of_time():
                 return rep
             rep.packs += 1
-            problems, checked, nbytes = _member_problems(path, chosen=chosen)
+            try:
+                problems, checked, nbytes = _member_problems(path, chosen=chosen)
+            except OSError as err:  # the drive's, not damage: left as is, the rest is still checked
+                rep.unread.append(f"pack {pack_id}: {err}")
+                continue
             rep.objects += checked
             rep.bytes += nbytes
             if problems:
@@ -860,7 +935,11 @@ class Vault:
                 continue
             if out_of_time():
                 return rep
-            got, n = self._hash_object(sha)  # an OSError is the drive's: raised, nothing renamed
+            try:
+                got, n = self._hash_object(sha)
+            except OSError as err:  # the drive's, not damage: left as is
+                rep.unread.append(f"object {sha[:12]}: {err}")
+                continue
             rep.objects += 1
             rep.bytes += n
             if got != sha:
