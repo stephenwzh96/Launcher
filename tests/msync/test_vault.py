@@ -24,6 +24,15 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def rot_member(pack: Path, member: str) -> None:
+    """Flip one byte inside a pack member's data (bit rot, a torn write)."""
+    with zipfile.ZipFile(pack) as zf:
+        info = zf.getinfo(member)
+    raw = bytearray(pack.read_bytes())
+    raw[info.header_offset + 30 + len(info.filename.encode()) + len(info.extra)] ^= 0xFF
+    pack.write_bytes(bytes(raw))
+
+
 class VaultCase(TempDirCase):
     def setUp(self) -> None:
         super().setUp()
@@ -524,19 +533,74 @@ class FindTest(VaultCase):
 
 
 class RepairTest(VaultCase):
-    def test_an_unreadable_pack_is_set_aside_and_its_objects_stored_again(self) -> None:
+    def two_files_one_deleted(self) -> Path:
+        """a.csv and b.csv in one pack; a.csv then deleted on the PC (the vault holds its only copy)."""
         self.write("a.csv", "a" * 100)
         self.write("b.csv", "b" * 100)
         self.run_backup()
-        pack = next((self.vault.path / "packs").glob("*.zip"))
-        pack.write_bytes(pack.read_bytes()[: pack.stat().st_size // 2])  # a torn write
+        (self.cfg.home / "Data" / "a.csv").unlink()
+        self.run_backup()
+        packs = list((self.vault.path / "packs").glob("*.zip"))
+        self.assertEqual(len(packs), 1)
+        return packs[0]
+
+    def old_a_restores(self) -> None:
+        out = self.tmp / f"old{len(list(self.tmp.glob('old*')))}"
+        rep = self.open_vault().restore(Vault.read_snapshot(self.snapshots()[0]), "Data/a.csv", out)
+        self.assertEqual(rep.written, ["Data/a.csv"], rep.refused)
+        self.assertEqual((out / "Data" / "a.csv").read_bytes(), b"a" * 100)
+
+    def test_a_torn_pack_keeps_its_intact_members_and_the_lost_one_is_stored_again(self) -> None:
+        pack = self.two_files_one_deleted()
+        with zipfile.ZipFile(pack) as zf:
+            cut = zf.getinfo(sha(b"b" * 100)).header_offset + 96  # b cut short, the ZIP directory gone
+        pack.write_bytes(pack.read_bytes()[:cut])
         (self.vault.path / "index" / "packs.json").unlink()
         res = self.run_backup()
         self.assertTrue(res.complete, res.error)
-        self.assertEqual(res.new_objects, 2)  # stored again from the PC
+        self.assertEqual(res.new_objects, 1)  # b, stored again from the PC; a was kept from the torn pack
         self.assertTrue(res.problems)
         self.assertTrue(pack.with_name(pack.name + ".bad").exists())  # kept, never deleted
-        self.assertIn("quarantined", (self.vault.path / "log.txt").read_text())
+        self.assertIn("1 intact objects moved", (self.vault.path / "log.txt").read_text())
+        self.old_a_restores()
+        self.assertTrue(self.open_vault().verify().ok)
+
+    def test_a_damaged_member_never_costs_its_pack_mates(self) -> None:
+        pack = self.two_files_one_deleted()
+        rot_member(pack, sha(b"b" * 100))
+        v = self.open_vault()
+        with v.holding_lock("desktop"):
+            rep = v.verify()
+        self.assertEqual(rep.quarantined, [f"pack {pack.name[:-4]}"])
+        self.old_a_restores()  # the only copy of the deleted file is still reachable
+        self.assertEqual(self.run_backup().new_objects, 1)  # b again, from the PC
+        self.assertTrue(self.open_vault().verify().ok)
+
+    def test_a_drive_error_opening_a_pack_stops_the_run_and_sets_nothing_aside(self) -> None:
+        self.write("a.csv", "a" * 100)
+        self.run_backup()
+        (self.vault.path / "index" / "packs.json").unlink()
+        self.write("b.csv", "b" * 100)
+        with mock.patch.object(vault_mod.zipfile, "ZipFile", side_effect=PermissionError(13, "in use")):
+            res = self.run_backup()
+        self.assertIn("in use", res.error)
+        self.assertEqual(len(self.snapshots()), 1)
+        self.assertEqual(list(self.vault.path.rglob("*.bad")), [])
+        self.assertEqual(len(list((self.vault.path / "packs").glob("*.zip"))), 1)
+
+    def test_a_drive_error_reading_a_member_or_large_object_sets_nothing_aside(self) -> None:
+        self.write("a.csv", "a" * 100)
+        self.write("big.bin", os.urandom(SMALL * 2))
+        self.run_backup()
+        v = self.open_vault()
+        with v.holding_lock("desktop"):
+            with mock.patch.object(zipfile.ZipFile, "open", side_effect=OSError(5, "I/O error")):
+                with self.assertRaises(OSError):
+                    v.verify()
+            with mock.patch.object(Vault, "_hash_object", side_effect=OSError(5, "I/O error")):
+                with self.assertRaises(OSError):
+                    v.verify()
+        self.assertEqual(list(self.vault.path.rglob("*.bad")), [])
         self.assertTrue(self.open_vault().verify().ok)
 
     def test_a_damaged_newest_snapshot_falls_back_to_the_one_before(self) -> None:
@@ -553,21 +617,20 @@ class RepairTest(VaultCase):
         self.assertTrue(any("unreadable" in p for p in res.problems))
         self.assertEqual(set(self.latest()["files"]), {"Data/a.csv", "Data/b.csv"})
 
-    def test_a_pack_that_fails_its_check_after_writing_is_set_aside_and_stored_again(self) -> None:
+    def test_a_pack_that_fails_its_check_is_never_placed_and_is_stored_again(self) -> None:
         self.write("a.csv", "a" * 100)
-        real = vault_mod._Pack.seal
+        real = vault_mod._Pack.finish
 
-        def seal_then_rot(pack):
+        def finish_then_rot(pack):
             real(pack)
-            raw = bytearray(pack.final.read_bytes())
-            raw[40] ^= 0xFF  # inside the first member's data
-            pack.final.write_bytes(bytes(raw))
+            rot_member(pack.tmp, pack.shas[0])
 
-        with mock.patch.object(vault_mod._Pack, "seal", seal_then_rot):
+        with mock.patch.object(vault_mod._Pack, "finish", finish_then_rot):
             res = self.run_backup()
         self.assertIn("failed its check", res.error)
         self.assertEqual(self.snapshots(), [])
-        self.assertEqual(len(list((self.vault.path / "packs").glob("*.bad"))), 1)
+        self.assertEqual(list((self.vault.path / "packs").glob("*.zip")), [])  # checked as .tmp, never placed
+        self.assertEqual(len(list((self.vault.path / "packs").glob("*.zip.bad"))), 1)
         res = self.run_backup()
         self.assertTrue(res.complete, res.error)
         self.assertEqual(res.new_objects, 1)
@@ -656,6 +719,37 @@ class SqliteTest(VaultCase):
         self.assertIsNotNone(self.run_backup().snapshot)
         self.assertEqual(self.restored_rows(), 5)
 
+    def test_the_copy_never_opens_the_source_read_write(self) -> None:
+        import sqlite3
+
+        calls = []
+
+        def refuse(target, *a, **k):
+            calls.append(str(target))
+            raise sqlite3.OperationalError("unable to open database file")
+
+        with mock.patch.object(vault_backup.sqlite3, "connect", refuse):
+            res = self.run_backup()
+        self.assertEqual(res.unstable, 1)
+        self.assertEqual(len(calls), 1)  # one read-only try, no read-write fallback
+        self.assertIn("mode=ro", calls[0])
+
+    def test_a_closed_database_without_a_wal_is_read_with_nothing_written_beside_it(self) -> None:
+        import sqlite3
+
+        plain = self.cfg.home / "Data" / "plain" / "p.db"
+        plain.parent.mkdir()
+        conn = sqlite3.connect(plain)
+        conn.execute("create table t (x)")
+        conn.execute("insert into t values (1)")
+        conn.commit()
+        conn.close()
+        os.utime(plain, (self.now - 600, self.now - 600))
+        before = {p.name: p.stat().st_mtime_ns for p in plain.parent.iterdir()}
+        self.assertTrue(self.run_backup().complete)
+        self.assertEqual({p.name: p.stat().st_mtime_ns for p in plain.parent.iterdir()}, before)
+        self.assertIn("Data/plain/p.db", self.latest()["files"])
+
     def test_a_failed_copy_keeps_the_previous_version(self) -> None:
         self.run_backup()
         before = self.latest()["files"]["Data/curve.db"]
@@ -727,6 +821,17 @@ class RestoreSafetyTest(ReadBackTest):
 
 
 class HashCacheTest(VaultCase):
+    def test_rehash_finds_a_rewrite_that_kept_size_and_mtime(self) -> None:
+        f = self.write("a.csv", "AAAA")
+        self.run_backup()
+        st = f.stat()
+        f.write_bytes(b"BBBB")
+        os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.assertIsNone(self.run_backup().snapshot)  # missed: the known limit of the hash cache
+        res = self.run_backup(rehash=True)
+        self.assertIsNotNone(res.snapshot)
+        self.assertEqual(self.latest()["files"]["Data/a.csv"][0], sha(b"BBBB"))
+
     def test_a_stale_cached_sha_is_dropped_so_the_next_run_stores_the_new_content(self) -> None:
         f = self.write("big.bin", b"A" * (SMALL * 2))
         self.run_backup()

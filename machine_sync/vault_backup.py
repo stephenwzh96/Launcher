@@ -179,14 +179,16 @@ def sqlite_side(path: Path) -> list:
 
 
 def sqlite_copy(src: Path, dst: Path) -> None:
-    """A consistent copy of an SQLite database (its WAL included) made with SQLite's backup API, read-only on the
-    source. Raises SourceChanged when it cannot be made."""
+    """A consistent copy of an SQLite database (its WAL included) made with SQLite's backup API, opened read-only:
+    the database and its -wal/-journal are never written. With a -wal or -journal beside it the open is `mode=ro`
+    (SQLite may then create or touch the -shm, which is not data); with neither, `immutable=1` (nothing beside it is
+    touched), and the copy counts only if the database did not change while it was read. There is no read-write
+    fallback: when the read-only copy fails, SourceChanged (the previous snapshot's entry is kept)."""
+    side = any(Path(f"{src}{s}").exists() for s in ("-wal", "-journal"))
     try:
-        try:
-            conn = sqlite3.connect(src.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
-            conn.execute("select count(*) from sqlite_master").fetchone()
-        except sqlite3.Error:
-            conn = sqlite3.connect(str(src), timeout=30)  # a WAL database with no -shm yet cannot open read-only
+        before = src.stat()
+        conn = sqlite3.connect(src.resolve().as_uri() + ("?mode=ro" if side else "?mode=ro&immutable=1"),
+                               uri=True, timeout=30)
         try:
             out = sqlite3.connect(str(dst))
             try:
@@ -195,6 +197,10 @@ def sqlite_copy(src: Path, dst: Path) -> None:
                 out.close()
         finally:
             conn.close()
+        after = src.stat()
+        if not side and ((after.st_size, after.st_mtime_ns) != (before.st_size, before.st_mtime_ns)
+                         or any(Path(f"{src}{s}").exists() for s in ("-wal", "-journal"))):
+            raise SourceChanged("changed while being copied")
     except (sqlite3.Error, OSError) as err:
         raise SourceChanged(f"SQLite copy failed ({err})") from err
     finally:
@@ -311,9 +317,10 @@ def restore_git(vault: Vault, entry: dict, to_dir: Path) -> None:
 
 # ----------------------------------------------------------------- one run
 def backup(cfg: Settings, vault: Vault, now: float | None = None, budget_s: float | None = None,
-           clock: Callable[[], float] = time.monotonic) -> BackupResult:
+           clock: Callable[[], float] = time.monotonic, rehash: bool = False) -> BackupResult:
     """One backup run into `vault` (see the module's text). Never raises for a drive error: the run stops, nothing
-    of it becomes visible but the packs it sealed, and the result says why."""
+    of it becomes visible but the packs it sealed, and the result says why. `rehash`: ignore the hash cache and read
+    every file (a rewrite that kept both size and mtime_ns is otherwise missed)."""
     now = time.time() if now is None else now
     deadline = clock() + budget_s if budget_s is not None else None
     res = BackupResult()
@@ -332,6 +339,8 @@ def backup(cfg: Settings, vault: Vault, now: float | None = None, budget_s: floa
         vault.load_index()  # a damaged pack is quarantined here: its objects are stored again below
         found = vault.latest_readable(cfg.machine)  # a damaged newest snapshot: the one before it
         prev = found[1] if found else {"files": {}, "git": {}}
+        if rehash:
+            cache["files"] = {}
         files = _backup_files(cfg, vault, now, deadline, clock, cache, prev, res)
         gits = _backup_git(cfg, vault, now, deadline, clock, cache, prev, res) if files is not None else None
         vault.seal()
@@ -633,6 +642,7 @@ def add_parser(sub) -> None:
     b.add_argument("--budget-min", type=float, default=None)
     b.add_argument("--quiet", action="store_true")
     b.add_argument("--background", action="store_true", help="low CPU and disk priority (the automatic start)")
+    b.add_argument("--rehash", action="store_true", help="read every file again, ignoring the hash cache")
     ver = vs.add_parser("verify")
     ver.add_argument("--sample", type=float, default=None, help="check only this percentage of the objects")
     ver.add_argument("--repair", action="store_true", help="set damaged packs and objects aside (as .bad) so the "
@@ -690,7 +700,7 @@ def vault_main(a, cfg: Settings, say: Callable[[str], None], roots: list[Path] |
             raise
         if a.vcmd == "backup":
             budget = a.budget_min * 60 if a.budget_min else None
-            res = backup(cfg, vault, budget_s=budget)
+            res = backup(cfg, vault, budget_s=budget, rehash=a.rehash)
             if not a.quiet or res.error:
                 say(res.line())
             return 0 if not res.error else 1
@@ -757,6 +767,9 @@ def vault_main(a, cfg: Settings, say: Callable[[str], None], roots: list[Path] |
     except VaultError as err:
         if not (a.vcmd == "backup" and getattr(a, "quiet", False)):
             say(f"vault: {err}")
+        return 1
+    except OSError as err:  # the drive (in use, an I/O error, pulled): nothing was set aside or renamed
+        say(f"vault: a drive error stopped the command ({err})")
         return 1
     raise ValueError(a.vcmd)
 

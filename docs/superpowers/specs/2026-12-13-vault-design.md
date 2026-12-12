@@ -49,7 +49,11 @@ It is not a second sync: it never writes into the PC's folders except on an expl
   check out the branch). Uncommitted files in a repo that are neither ignored nor committed are in neither the data
   set nor the bundles (by design: the data set is the ignored files).
 - **SQLite databases** (by their header, e.g. Curve's sfrcurve.db with a live WAL) are stored as a consistent copy
-  made with SQLite's own backup API (read-only on the source) into the vault's `tmp\`; the copy is what is stored.
+  made with SQLite's own backup API into the vault's `tmp\`; the copy is what is stored. The source is opened
+  read-only and the database and its -wal/-journal are never written: with a -wal or -journal beside it the open
+  is `mode=ro`, and SQLite may then create or touch the `-shm` beside it (not data: the sync skips it); with
+  neither, `immutable=1`, nothing beside it is touched, and the copy counts only if the database did not change while
+  it was read. There is no read-write fallback.
   The hash cache also keys on the -wal/-journal file's size and time, so a database whose WAL alone changed is copied
   again. If the copy fails, the previous snapshot's entry is kept.
 
@@ -86,9 +90,12 @@ written or deleted. A PC remembers the vault id it last used
    only new or changed files are read.
 4. For each sha not in the vault: read, write to the open pack (or to `objects/` if large), checking the bytes
    written hash to the sha. Seal the pack (close, flush, fsync, rename) at `PACK_TARGET` and at the end of the run,
-   then **read every member back against its sha256** before its objects count; a pack that fails is set aside as
-   `.bad` and the run stops, so the next run stores those objects again. A cached sha that no longer matches the
-   file drops out of the hash cache. A repo whose files Git cannot list stops the run (no snapshot missing it).
+   then **read every member back against its sha256 while it is still a `.tmp`**, before it is renamed into place,
+   so only checked packs ever appear as `.zip` (the read-back proves the write path; it may come from Windows'
+   cache, so it is not a media test). A pack that fails is kept as `<id>.zip.bad` and the run stops, so the next run
+   stores those objects again. A cached sha that no longer matches the file drops out of the hash cache. **Known
+   limit:** a file rewritten with the same size and the same mtime_ns (a fetcher that sets the time from
+   Last-Modified) is taken as unchanged; `vault backup --rehash` reads every file again and finds it. A repo whose files Git cannot list stops the run (no snapshot missing it).
 5. Extend each repo's bundle chain when its refs changed (repos: the sync's repo list plus Git repos found directly
    under the plain roots, e.g. MarcoSynegy/fxmgt).
 6. Write the snapshot if anything differs from the last one. Release the lock, append to `log.txt`, update
@@ -101,11 +108,16 @@ run that finished the whole data set, so a snapshot is always complete.
 **Robustness on a removable exFAT drive** (no journal): nothing is visible until renamed into place; every pack and
 object is fsynced before its rename; a `.tmp` left by a pulled drive is deleted by the next run; the index cache is
 derived data and is rebuilt when it disagrees with the packs on disk. A read or write error on the drive stops the
-run (no partial snapshot) and is reported, never retried in a loop. **Self-repair** (review I-2/I-3): a pack that
-cannot be opened is renamed `<id>.zip.bad` and its objects count as missing, so the run stores them again from the
-PC; a damaged newest snapshot is skipped for the one before it; both are logged in `log.txt` and the run line. A
-verify that holds the lock (`vault verify --repair`, the weekly sample) sets damaged packs and objects aside the same
-way. A run stops cleanly when the drive would be left with under 1 GB free. The lock is an exclusive create; a lock
+run (no partial snapshot) and is reported, never retried in a loop. **Self-repair** (review I-2/I-3, R-1/R-2): only
+evidence of damage counts (a bad ZIP directory or CRC, a broken deflate stream, a member cut short, content not
+matching its sha256); any other read error (in use, an I/O error, the drive gone) stops the run with nothing renamed.
+A damaged pack never costs its intact members: under the lock, every member that still checks out (read from its
+ZIP directory, or from the local headers when the directory is torn) is copied into a new pack, sealed and checked,
+and only then is the old pack renamed `<id>.zip.bad` (kept, never deleted). Only the truly damaged objects go
+missing, and the next run stores them again if the PC still has them. A damaged large object is renamed
+`<sha>.bad`. A damaged newest snapshot is skipped for the one before it. All of it is logged in `log.txt` and the run
+line. This happens when a backup opens the index, and in a verify that holds the lock (`vault verify --repair`, the
+weekly sample). A run stops cleanly when the drive would be left with under 1 GB free. The lock is an exclusive create; a lock
 held by a live process of this PC never expires, one from another PC after 6 h.
 
 ## Automatic runs
@@ -130,6 +142,7 @@ text gets one line: last backup (when, files, new content), and a warning when n
 - `vault verify [--sample PCT] [--repair]` — read every pack and object back and check sha256 (and that every
   snapshot's objects exist). Default full; the automatic run does a 2 % sample once a week (snapshots: each PC's
   newest and those since the last check). `--repair` sets damaged parts aside for the next backup to store again.
+- `vault backup [--budget-min N] [--rehash]` — the run above; `--rehash` ignores the hash cache.
 - `vault list [SNAPSHOT] [--prefix P]` — paths in a snapshot (default latest of this PC).
 - `vault restore PREFIX --to DIR [--snapshot S] [--overwrite]` — write files under PREFIX from a snapshot into
   DIR (never into the live folders unless DIR is given as one), each checked against its sha256 and written under a

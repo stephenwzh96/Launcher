@@ -229,6 +229,10 @@ class CommandsTest(TempDirCase):
         self.assertEqual(self.cmd("vault", "--vault", str(self.tmp / "nothing"), "backup"), 1)
         self.assertIn("no vault", self.said[0])
 
+    def test_selftest_needs_only_a_little_free_space(self) -> None:
+        with mock.patch.object(vault_mod.shutil, "disk_usage", return_value=mock.Mock(free=20 << 20)):
+            self.assertEqual(cli.selftest(), 0)
+
     def test_selftest_imports_the_vault_modules(self) -> None:
         self.assertIn("vault", cli.MODULES)
         self.assertIn("vault_backup", cli.MODULES)

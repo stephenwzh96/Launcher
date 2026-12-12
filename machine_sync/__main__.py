@@ -62,7 +62,7 @@ def _dry_run() -> None:
         from .vault import init_vault
         from .vault_backup import backup
 
-        vault = init_vault(Path(tmp) / "drive", min_free=0)  # a temp folder as the vault's drive
+        vault = init_vault(Path(tmp) / "drive", pack_target=1 << 20, min_free=0)  # a temp folder as the vault's drive
         res = backup(pcs["laptop"], vault, now=now)
         restored = Path(tmp) / "restored"
         if not res.snapshot or not vault.restore(vault.latest("laptop"), "Data", restored).ok \
