@@ -795,6 +795,30 @@ class RepairTest(VaultCase):
         want[bad:bad + 4096] = bytes(4096)
         self.assertEqual(got, bytes(want))
 
+    def test_a_dead_stretch_is_not_crawled_sector_by_sector(self) -> None:
+        f = self.tmp / "pack.bin"
+        f.write_bytes(bytes(range(256)) * 4096)  # 1 MiB: one chunk
+        real_open, opened, reads = Path.open, [], []
+
+        class Dead(_SectorReader):  # everything from 64 KiB on is unreadable
+            def read(self, n: int) -> bytes:
+                reads.append(n)
+                if self.raw.tell() + n > 64 * 1024:
+                    raise MediaError(22, "Data error (cyclic redundancy check)")
+                return self.raw.read(n)
+
+        def open_(p, *a, **kw):
+            opened.append(kw.get("buffering", a[1] if len(a) > 1 else -1))
+            return Dead(real_open(p, *a, **kw), 0)
+
+        with mock.patch.object(Path, "open", autospec=True, side_effect=open_):
+            got = vault_mod._read_around_damage(f)
+        self.assertEqual(opened, [0])  # unbuffered: a sector read reads that sector only
+        self.assertEqual(got[:64 * 1024], f.read_bytes()[:64 * 1024])
+        self.assertEqual(got[64 * 1024:], bytes(len(got) - 64 * 1024))
+        # 2 chunk reads (one retry), 16 good + 16 bad sector reads, then the rest of the chunk is zeroed
+        self.assertEqual(len(reads), 2 + 16 + vault_mod.SECTOR_BAD_RUN)
+
     def test_a_bad_sector_in_a_torn_pack_spares_members_outside_it(self) -> None:
         v = Vault(self.vault.path, pack_max_object=SMALL, pack_target=1 << 20, min_free=0)
         with v.holding_lock("desktop"):

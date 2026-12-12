@@ -50,6 +50,7 @@ MEDIA_ERRORS = (23, 1392)  # Windows: ERROR_CRC (a bad sector, "data error") and
 
 MEDIA_RETRY_S = 0.5  # a media error is read again once after this pause: a USB glitch can show as ERROR_CRC too
 SECTOR = 4096  # a read that fails for damage is retried sector by sector, so one bad sector costs only itself
+SECTOR_BAD_RUN = 16  # this many bad sectors in a row: the rest of that 1 MB chunk is zeroed (bounded time)
 
 
 def is_damage(err: BaseException) -> bool:
@@ -382,7 +383,9 @@ def _read_around_damage(path: Path) -> bytes:
     """A file's bytes, with any 4 KiB sector that cannot be read for damage (a bad sector, failing twice) filled with
     zeros: only the members on it then fail their sha256 and are not kept."""
     out = bytearray()
-    with path.open("rb") as f:
+    # unbuffered, so a sector read reads that sector only (a buffered 4 KiB read fetches 8 KiB and loses a good
+    # neighbour of a bad sector)
+    with path.open("rb", buffering=0) as f:
         size = os.fstat(f.fileno()).st_size
 
         def read_at(pos: int, n: int) -> bytes:
@@ -392,20 +395,25 @@ def _read_around_damage(path: Path) -> bytes:
         while len(out) < size:
             want = min(CHUNK, size - len(out))
             try:
-                chunk = read_at(len(out), want)
+                chunk = _media_retry(lambda: read_at(len(out), want))
             except OSError as err:
                 if not is_damage(err):
                     raise
                 chunk = bytearray()
-                start = len(out)
+                start, bad_run = len(out), 0
                 while len(chunk) < want:  # sector by sector: zero only what still fails
                     pos, n = start + len(chunk), min(SECTOR, want - len(chunk))
-                    try:
-                        chunk += _media_retry(lambda: read_at(pos, n)) or bytes(n)
+                    if bad_run >= SECTOR_BAD_RUN:  # a dead stretch: zero the rest of this chunk, don't crawl it
+                        chunk += bytes(want - len(chunk))
+                        break
+                    try:  # no pause here: the whole chunk's read was already retried
+                        chunk += read_at(pos, n) or bytes(n)
+                        bad_run = 0
                     except OSError as err2:
                         if not is_damage(err2):
                             raise
                         chunk += bytes(n)
+                        bad_run += 1
             if not chunk:
                 break
             out += chunk
