@@ -62,6 +62,8 @@ VAULT_ALSO: dict[str, list[str]] = {
     "MarcoSynegy/data/": ["*.log"],
     "MarcoSynegy/data_staging/": ["*.log"],
 }
+# Files (from home) whose values a VAULT_ALSO file must not contain: read in memory by each run, never logged or stored
+VAULT_SECRET_SOURCES = ("MarcoSynegy/JPMQS.txt",)
 
 
 def syncthing_folders(home: Path, localappdata: str | Path | None) -> tuple[Path, ...]:

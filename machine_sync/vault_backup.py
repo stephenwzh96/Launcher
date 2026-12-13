@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -23,10 +24,10 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from .data_files import data_files, is_sqlite
+from .data_files import data_files, is_sqlite, only_by_also
 from .gitops import git
 from .settings import (STABLE_S, VAULT_BUDGET_MIN, VAULT_CHAIN_MAX, VAULT_EVERY_H, VAULT_FORMAT, VAULT_FULL_DAYS,
-                       VAULT_ALSO, VAULT_RETRY_MIN, VAULT_VERIFY_DAYS, VAULT_VERIFY_SAMPLE, VAULT_WARN_DAYS, Settings)
+                       VAULT_ALSO, VAULT_RETRY_MIN, VAULT_SECRET_SOURCES, VAULT_VERIFY_DAYS, VAULT_VERIFY_SAMPLE, VAULT_WARN_DAYS, Settings)
 from .vault import (CHUNK, SourceChanged, Vault, VaultError, check_manifest, find_vault, human, init_vault,
                     vault_dir)
 
@@ -36,6 +37,13 @@ CACHE_SAVE_FILES, CACHE_SAVE_S = 5000, 300  # a long first run saves the hash ca
 # refs never bundled: a stash can hold ignored files (.env, JPMQS.txt: `git stash -a`), filter-branch's backups keep
 # what was purged, and remote-tracking refs are GitHub's copy (and move with every fetch)
 SKIP_REFS = ("refs/stash", "refs/original/", "refs/remotes/")
+# What a file kept only through VAULT_ALSO (logs the sync skips) must not hold: an unredacted key-like parameter, or a
+# bearer token. A value that is a redaction marker (REDACTED, xxxx, a placeholder) is fine.
+KEY_LIKE = re.compile(rb"""(?i)(?<![a-z0-9])(?:api[_-]?key|apikey|access[_-]?token|client[_-]?secret|token|secret
+    |password|passwd|key)["']?\s*[=:]\s*["']?([a-z0-9_\-]{16,})""".replace(b"\n    ", b""))
+BEARER = re.compile(rb"""(?i)authorization["']?\s*[=:]\s*["']?bearer\s+([a-z0-9._~+/\-]{20,}=*)""")
+REDACTION = re.compile(rb"(?i)redact|mask|hidden|placeholder|^your|^(x+|_+|-+|0+)$")
+SCAN_OVERLAP = 4096  # bytes a streamed scan carries over between chunks, so a match across a chunk edge is seen
 
 
 @dataclass
@@ -47,6 +55,7 @@ class BackupResult:
     bundles: int = 0  # Git bundles made this run
     unstable: int = 0  # changed in the last STABLE_S, or while being copied: the last snapshot's version kept
     unreadable: list[str] = field(default_factory=list)
+    refused: list[str] = field(default_factory=list)  # VAULT_ALSO files that may hold a secret: previous version kept
     problems: list[str] = field(default_factory=list)  # damaged packs or snapshots found (quarantined, or skipped)
     complete: bool = False  # the whole data set was gone through (not stopped by the budget or an error)
     snapshot: Path | None = None  # written this run (None: stopped, or nothing changed)
@@ -69,6 +78,8 @@ class BackupResult:
             extra.append(f"{self.unstable} being written (previous version kept)")
         if self.unreadable:
             extra.append(f"{len(self.unreadable)} unreadable")
+        if self.refused:
+            extra.append(f"{len(self.refused)} refused: possible secret in {', '.join(self.refused[:3])}")
         if self.problems:
             extra.append(f"{len(self.problems)} damaged parts of the vault set aside (see log.txt)")
         if self.verify:
@@ -298,7 +309,8 @@ def _chain_ok(entry, vault: Vault) -> bool:
 def restore_git(vault: Vault, entry: dict, to_dir: Path) -> None:
     """Rebuild a repo from its chain of bundles: a new repo at to_dir, each bundle fetched in order, every ref set to
     the snapshot's tips, and what the folder had checked out: its branch, or its detached commit (`checkout --detach`;
-    the first branch when the bundles lack that commit, as a detached commit no ref reaches is not bundled)."""
+    the first branch when the bundles lack that commit, as in a snapshot made before detached commits were bundled).
+    No ref of the vault's own is left in the restored repo."""
     to_dir = Path(to_dir)
     if not isinstance(entry, dict) or not entry.get("chain"):
         raise VaultError("this snapshot holds no bundle chain for that repo (made by an older tool?)")
@@ -312,7 +324,14 @@ def restore_git(vault: Vault, entry: dict, to_dir: Path) -> None:
         for i, (sha, _size) in enumerate(entry["chain"]):
             bundle = work / f"{i}.bundle"
             vault.save_object(sha, bundle)
-            git(to_dir, "fetch", "-q", str(bundle), f"+refs/*:refs/vault-restore/{i}/*", check=True)
+            specs = [f"+refs/*:refs/vault-restore/{i}/*"]
+            heads = git(to_dir, "bundle", "list-heads", str(bundle), check=True).stdout.split()
+            if "HEAD" in heads:  # a bundle whose only new commit is a detached HEAD names it HEAD
+                specs.append(f"+HEAD:refs/vault-restore/{i}/HEAD")
+            git(to_dir, "fetch", "-q", str(bundle), *specs, check=True)
+            for j, commit in enumerate(entry.get("detached") or []):  # bundled as objects: kept reachable meanwhile
+                if git(to_dir, "cat-file", "-e", f"{commit}^{{commit}}").returncode == 0:
+                    git(to_dir, "update-ref", f"refs/vault-restore/detached/{j}", commit, check=True)
         for ref, obj in sorted(entry["tips"].items()):
             git(to_dir, "update-ref", ref, obj, check=True)
         for ref in git(to_dir, "for-each-ref", "--format=%(refname)", "refs/vault-restore").stdout.split():
@@ -405,6 +424,55 @@ def backup(cfg: Settings, vault: Vault, now: float | None = None, budget_s: floa
     return res
 
 
+def secret_values(cfg: Settings) -> list[bytes]:
+    """The values in this PC's secret files (VAULT_SECRET_SOURCES, e.g. JPMQS.txt's labelled blocks), for the content
+    check of VAULT_ALSO files: kept in memory only, never logged, printed or stored. A missing or unreadable file
+    gives nothing (that part of the check is skipped). Values: what follows `=` or `:` on a line, or a bare line;
+    12+ characters, no spaces, not a URL."""
+    out: set[bytes] = set()
+    for rel in VAULT_SECRET_SOURCES:
+        try:
+            text = (cfg.home / rel).read_text(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            continue
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "://" in line:
+                continue
+            cut = min((i for i in (line.find("="), line.find(":")) if i >= 0), default=-1)
+            value = line[cut + 1:].strip().strip("\"'").strip() if cut >= 0 else line
+            if len(value) >= 12 and not any(ch.isspace() for ch in value):
+                out.add(value.encode("utf-8"))
+    return sorted(out)
+
+
+def possible_secret(data: bytes, values: list[bytes]) -> bool:
+    """`data` holds one of `values`, an unredacted key-like parameter, or a bearer token."""
+    if any(v in data for v in values):
+        return True
+    return any(not REDACTION.search(m.group(1)) for rx in (KEY_LIKE, BEARER) for m in rx.finditer(data))
+
+
+def _scan_file(path: Path, values: list[bytes]) -> tuple[bool, str]:
+    """(possible secret, sha256) of a file, streamed; the sha lets put_file check it stores exactly what was read."""
+    h, tail, hit = hashlib.sha256(), b"", False
+    overlap = max([SCAN_OVERLAP] + [len(v) for v in values])
+    try:
+        with path.open("rb") as f:
+            for chunk in iter(lambda: f.read(CHUNK), b""):
+                h.update(chunk)
+                window = tail + chunk
+                hit = hit or possible_secret(window, values)
+                tail = window[-overlap:]
+    except OSError as err:
+        raise SourceChanged(f"cannot read ({err.strerror or err})") from err
+    return hit, h.hexdigest()
+
+
+class _Refused(Exception):
+    """A VAULT_ALSO file that may hold a secret."""
+
+
 def _backup_files(cfg: Settings, vault: Vault, now: float, deadline: float | None, clock: Callable[[], float],
                   cache: dict, prev: dict, res: BackupResult) -> dict[str, list] | None:
     """path -> [sha256, size, mtime_ns] for the whole data set, with every content stored; None when the budget ran
@@ -412,6 +480,13 @@ def _backup_files(cfg: Settings, vault: Vault, now: float, deadline: float | Non
     database is stored as a consistent copy (its entry's size is the copy's)."""
     known: dict = cache["files"]
     out: dict[str, list] = {}
+    loaded: list[list[bytes]] = []
+
+    def values() -> list[bytes]:  # read once, and only when a VAULT_ALSO file is read
+        if not loaded:
+            loaded.append(secret_values(cfg))
+        return loaded[0]
+
     since_save, saved_at = 0, clock()
     for rel, path in sorted(data_files(cfg, strict=True, also=VAULT_ALSO).items()):
         if deadline is not None and clock() > deadline:
@@ -442,9 +517,10 @@ def _backup_files(cfg: Settings, vault: Vault, now: float, deadline: float | Non
                 sha, size = c[2], st.st_size
             elif c[3] == sqlite_side(path):  # an SQLite database: unchanged only if its WAL is too
                 sha, size = c[2], c[4]
+        guard = only_by_also(rel)  # kept only through VAULT_ALSO: its content is checked before it is stored
         if sha is None or not vault.has(sha):
             try:  # only the PC's side is caught here: an error writing to the drive stops the run
-                if is_sqlite(path):
+                if is_sqlite(path) and not guard:
                     side = sqlite_side(path)
                     copy = vault.tmp_dir / f"{uuid.uuid4().hex}.sqlite"
                     sqlite_copy(path, copy)
@@ -458,6 +534,8 @@ def _backup_files(cfg: Settings, vault: Vault, now: float, deadline: float | Non
                     data = _read_bytes(path)
                     sha, size = hashlib.sha256(data).hexdigest(), len(data)
                     res.hashed += 1
+                    if guard and possible_secret(data, values()):
+                        raise _Refused
                     after = _stat(path)
                     if (after.st_size, after.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
                         raise SourceChanged("changed while being read")
@@ -466,7 +544,12 @@ def _backup_files(cfg: Settings, vault: Vault, now: float, deadline: float | Non
                         res.new_bytes += len(data)
                     known[rel] = [st.st_size, st.st_mtime_ns, sha]
                 else:
-                    if sha is None:
+                    if guard:
+                        hit, sha = _scan_file(path, values())
+                        res.hashed += 1
+                        if hit:
+                            raise _Refused
+                    elif sha is None:
                         sha = _hash_path(path)
                         res.hashed += 1
                     size = st.st_size
@@ -474,6 +557,11 @@ def _backup_files(cfg: Settings, vault: Vault, now: float, deadline: float | Non
                         res.new_objects += 1
                         res.new_bytes += st.st_size
                     known[rel] = [st.st_size, st.st_mtime_ns, sha]
+            except _Refused:
+                known.pop(rel, None)  # checked again next run
+                res.refused.append(rel)
+                keep_previous()
+                continue
             except SourceChanged as err:
                 known.pop(rel, None)  # a stale cached sha must not be tried again next run
                 res.unstable += 1
@@ -488,62 +576,77 @@ def _backup_files(cfg: Settings, vault: Vault, now: float, deadline: float | Non
 
 def _backup_git(cfg: Settings, vault: Vault, now: float, deadline: float | None, clock: Callable[[], float],
                 cache: dict, prev: dict, res: BackupResult) -> dict[str, dict] | None:
-    """repo -> {"chain": [[bundle sha256, size], ...], "tips": {ref: object}, "sig", "head", "full_at"}. A new
-    bundle is made only when the refs changed: a full one when there is no chain yet, it would pass VAULT_CHAIN_MAX
-    links, or the last full one is VAULT_FULL_DAYS old; otherwise an increment holding only what the previous tips
-    lack. A repo and its worktrees (one Git folder) share one chain. None when the budget ran out first."""
-    groups: dict[str, dict] = {}
-    out: dict[str, dict] = {}
+    """repo -> {"chain": [[bundle sha256, size], ...], "tips": {ref: object}, "detached": [commit, ...], "sig",
+    "head", "full_at"}. A new bundle is made only when the refs (or a detached HEAD) changed: a full one when there is
+    no chain yet, it would pass VAULT_CHAIN_MAX links, or the last full one is VAULT_FULL_DAYS old; otherwise an
+    increment holding only what the previous tips lack. A repo and its worktrees (one Git folder) share one chain;
+    each keeps its own checked-out branch or detached commit ("head"). The commits detached HEADs are on go into the
+    bundles too (as objects, not as refs), so a commit no branch reaches is kept. None when the budget ran out first."""
+    groups: dict[str, list[tuple[str, Path, str | None]]] = {}
     for name, path in git_repos(cfg).items():
         if deadline is not None and clock() > deadline:
             return None
-        key = common_dir(path)
-        head = repo_head(path)
-        if key in groups:  # a worktree of a repo already bundled: the same chain, its own checked-out branch
-            out[name] = {**groups[key], "head": head}
-            continue
-        old = prev["git"].get(name)
-        if not _chain_ok(old, vault):
-            old = cache["bundles"].get(key)
-        if not _chain_ok(old, vault):
-            old = None
-        refs = repo_refs(path)
-        if not refs:
-            if old is not None:
-                groups[key] = old
-                out[name] = {**old, "head": head}
-            continue
-        sig = refs_signature(refs)
-        if old is not None and old.get("sig") == sig:
-            entry = {**old, "head": head}
-        else:
-            full = (old is None or len(old["chain"]) >= VAULT_CHAIN_MAX
-                    or now - float(old.get("full_at") or 0) > VAULT_FULL_DAYS * 86400)
-            try:
-                if full:
-                    chain, full_at = [], now
-                    not_tips = None
-                else:
-                    chain, full_at = list(old["chain"]), float(old["full_at"])
-                    not_tips = _present(path, sorted(set(old["tips"].values())))
-                if full or _has_new(path, refs, not_tips or []):
-                    bundle = vault.tmp_dir / f"{uuid.uuid4().hex}.bundle"
-                    make_bundle(path, bundle, sorted(refs), not_tips)
-                    sha, size, new = vault.adopt(bundle)
-                    if new:
-                        res.new_objects += 1
-                        res.new_bytes += size
-                    res.bundles += 1
-                    chain.append([sha, size])
-            except RuntimeError as err:
-                res.unreadable.append(f"git {name} ({err})")
-                if old is not None:
-                    groups[key] = old
-                    out[name] = {**old, "head": head}
-                continue
-            entry = {"chain": chain, "tips": refs, "sig": sig, "head": head, "full_at": full_at}
-        out[name] = groups[key] = cache["bundles"][key] = entry
+        groups.setdefault(common_dir(path), []).append((name, path, repo_head(path)))
+    out: dict[str, dict] = {}
+    for key, members in groups.items():
+        if deadline is not None and clock() > deadline:
+            return None
+        entry = _bundle_group(key, members, vault, now, cache, prev, res)
+        if entry is not None:
+            for name, _path, head in members:
+                out[name] = {**entry, "head": head}
     return out
+
+
+def _bundle_group(key: str, members: list[tuple[str, Path, str | None]], vault: Vault, now: float, cache: dict,
+                  prev: dict, res: BackupResult) -> dict | None:
+    """One Git folder's chain entry (without "head"), a bundle added when its refs or detached commits changed."""
+    name, path, _head = members[0]
+    old = next((prev["git"].get(n) for n, _p, _h in members if _chain_ok(prev["git"].get(n), vault)), None)
+    if not _chain_ok(old, vault):
+        old = cache["bundles"].get(key)
+    if not _chain_ok(old, vault):
+        old = None
+    refs = repo_refs(path)
+    if not refs:
+        return old
+    detached = sorted({h for _n, _p, h in members if h and not h.startswith("refs/")})
+    sig = refs_signature({**refs, **{f"detached/{d}": d for d in detached}})  # unchanged when nothing is detached
+    if old is not None and old.get("sig") == sig:
+        return old
+    full = (old is None or len(old["chain"]) >= VAULT_CHAIN_MAX
+            or now - float(old.get("full_at") or 0) > VAULT_FULL_DAYS * 86400)
+    try:
+        if full:
+            chain, full_at = [], now
+            not_tips = None
+        else:
+            chain, full_at = list(old["chain"]), float(old["full_at"])
+            not_tips = _present(path, sorted(set(old["tips"].values()) | set(old.get("detached") or [])))
+        wanted = {**refs, **{f"detached/{d}": d for d in detached}}
+        if full or _has_new(path, wanted, not_tips or []):
+            bundle = vault.tmp_dir / f"{uuid.uuid4().hex}.bundle"
+            # a bundle needs a named ref: when only a detached commit is new, it is named HEAD, from the worktree
+            # that has it checked out (the other detached commits go in as plain objects)
+            seen = set(old.get("detached") or []) if old else set()
+            at, names = path, sorted(refs) + detached
+            for _n, p, h in sorted(members, key=lambda m: (m[2] in seen, m[0])):
+                if h in detached:
+                    at, names = p, ["HEAD"] + names
+                    break
+            make_bundle(at, bundle, names, not_tips)
+            sha, size, new = vault.adopt(bundle)
+            if new:
+                res.new_objects += 1
+                res.new_bytes += size
+            res.bundles += 1
+            chain.append([sha, size])
+    except RuntimeError as err:
+        res.unreadable.append(f"git {name} ({err})")
+        return old
+    entry = {"chain": chain, "tips": refs, "detached": detached, "sig": sig, "full_at": full_at}
+    cache["bundles"][key] = entry
+    return entry
 
 
 def _maybe_verify(cfg: Settings, vault: Vault, now: float, res: BackupResult, deadline: float | None,

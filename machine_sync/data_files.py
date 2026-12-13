@@ -24,14 +24,14 @@ SKIP_DIRS = {".git", ".venv", "venv", "env", "ENV", ".venv-ib", "node_modules", 
 # files (and folders) a job is still writing: half a file must never reach the other PC
 TEMP_SUFFIX = (".tmp", ".partial", ".part")
 # secrets: never data, and never kept by the vault whatever its VAULT_ALSO patterns say
-SECRET_FILE = re.compile(r"""(?ix)^(
-    \.env(\..*)? | .*\.env | token\.json | credentials.*\.json | secrets?\.toml | .*\.(pem|key|pfx|p12) | jpmqs\.txt
-)$""")
+# (one list: SKIP_FILE is built from it, so a new secret pattern cannot reach one and miss the other)
+SECRET_NAMES = r"""\.env(\..*)? | .*\.env | token\.json | credentials.*\.json | secrets?\.toml | .*\.(pem|key|pfx|p12)
+  | jpmqs\.txt"""
+SECRET_FILE = re.compile(rf"""(?ix)^({SECRET_NAMES})$""")
 # files still being written, the tools' own temp copies, locks and SQLite side files: never kept by the vault either
 WRITING_FILE = re.compile(r"(?i)^.*(\.(tmp|partial|part|tsync-tmp|msync-tmp|lock)|-wal|-shm|-journal)$|^~syncthing~.*$")
-SKIP_FILE = re.compile(r"""(?ix)^(
-    \.env(\..*)? | .*\.env | token\.json | credentials.*\.json | secrets?\.toml | .*\.(pem|key|pfx|p12)
-  | jpmqs\.txt
+SKIP_FILE = re.compile(rf"""(?ix)^(
+    {SECRET_NAMES}
   | .*\.log | .*\.py[cod] | \.coverage | nul | thumbs\.db | \.ds_store | .*\.tsync-tmp | .*\.msync-tmp | ~syncthing~.*
   | .*\.lock | .*-wal | .*-shm | .*-journal | .*\.sync-conflict-.* | \.stignore | .*\.(tmp|partial|part)
 )$""")
@@ -60,11 +60,20 @@ LOG_RECORDS = re.compile(r"(^|/)data/logs/sod_\d{4}-\d{2}-\d{2}\.json$")
 def _also_kept(full: str, name: str, also: dict[str, list[str]] | None) -> bool:
     """`full` (from home) is one of the vault's extra files (VAULT_ALSO): under a listed prefix, its name matching a
     listed pattern (any case), and neither a secret nor a file still being written."""
-    if not also or SECRET_FILE.match(name) or WRITING_FILE.match(name):
-        return False
     low, low_name = full.lower(), name.lower()
+    if not also or SECRET_FILE.match(name) or WRITING_FILE.match(name) or low.endswith(SKIP_SUFFIX):
+        return False
     return any(low.startswith(prefix.lower()) and any(fnmatch.fnmatchcase(low_name, pat.lower()) for pat in pats)
                for prefix, pats in also.items())
+
+
+def only_by_also(rel: str) -> bool:
+    """`rel` (a file of the vault's data set) is there only through VAULT_ALSO: the sync's own rules skip its name.
+    Such files have their content checked for secrets before the vault keeps them."""
+    norm = rel.replace("\\", "/")
+    if LOG_RECORDS.search(norm):
+        return False
+    return bool(SKIP_FILE.match(norm.split("/")[-1])) or norm.lower().endswith(SKIP_SUFFIX)
 
 
 def skipped(rel: str, also: dict[str, list[str]] | None = None, prefix: str = "") -> bool:

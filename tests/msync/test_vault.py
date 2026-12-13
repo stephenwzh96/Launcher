@@ -380,7 +380,7 @@ class AlsoTest(VaultCase):
     def put(self, rel: str, text: str = "x\n") -> None:
         p = self.cfg.home / rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text)
+        p.write_bytes(text.encode())  # exact bytes (no CRLF)
 
     def test_listed_logs_are_kept_and_nothing_secret_or_skipped_is(self) -> None:
         keep = ["MarcoSynegy/fxmgt/docs/evidence/requests.log", "MarcoSynegy/fxmgt/docs/evidence/sub/FETCH.LOG",
@@ -413,6 +413,90 @@ class AlsoTest(VaultCase):
         self.assertTrue(skipped("docs/a.log", also, "S/"))
         self.assertTrue(skipped("docs/a.log"))
         self.assertTrue(skipped("docs/JPMQS.txt", {"R/docs/": ["*"]}, "R/"))
+        self.assertTrue(skipped("config/local.yaml", {"R/": ["*.yaml"]}, "R/"))  # the sync's local config stays out
+        self.assertFalse(skipped("config/other.yaml", {"R/": ["*.yaml"]}, "R/"))
+
+    def test_one_secret_name_list_serves_the_sync_and_the_vault(self) -> None:
+        from machine_sync import data_files as df
+        for name in ("JPMQS.txt", ".env", ".env.local", "a.pem", "x.key", "credentials_a.json", "token.json",
+                     "secrets.toml"):
+            self.assertTrue(df.SECRET_FILE.match(name), name)
+            self.assertTrue(df.SKIP_FILE.match(name), name)
+        self.assertIn(df.SECRET_NAMES, df.SKIP_FILE.pattern)
+
+    LOG = "MarcoSynegy/data/fx/requests.log"
+
+    def also_backup(self):
+        with mock.patch.object(vault_backup, "VAULT_ALSO", {"MarcoSynegy/data/": ["*.log"]}):
+            return self.run_backup()
+
+    def rewrite(self, rel: str, text: str) -> None:
+        self.put(rel, text)
+        self.now += 3 * vault_backup.STABLE_S
+        os.utime(self.cfg.home / rel, (self.now - 2 * vault_backup.STABLE_S,) * 2)
+
+    def assert_refused(self, res, clean: str, secret: bytes) -> None:
+        self.assertEqual(res.refused, [self.LOG])
+        self.assertIn(f"refused: possible secret in {self.LOG}", res.line())
+        self.assertNotIn(secret.decode(), res.line())
+        self.assertEqual(self.latest()["files"][self.LOG][0], sha(clean.encode()))  # the previous version kept
+        for p in self.vault.path.rglob("*"):
+            if p.is_file():
+                raw = p.read_bytes()
+                if p.suffix == ".zip":
+                    with zipfile.ZipFile(p) as zf:
+                        raw += b"".join(zf.read(n) for n in zf.namelist())
+                self.assertNotIn(secret, raw, p)
+
+    def test_a_log_with_an_unredacted_key_is_refused_and_its_last_version_kept(self) -> None:
+        clean = "GET /series?api_key=REDACTED&id=1\nGET /x?api_key=xxxxxxxxxxxxxxxxxxxx\n"
+        self.put(self.LOG, clean)
+        res = self.also_backup()
+        self.assertEqual(res.refused, [])
+        self.assertIn(self.LOG, self.latest()["files"])
+        for line, secret in (("GET /series?api_key=FAKEkey0123456789abcdef&id=1\n", b"FAKEkey0123456789abcdef"),
+                             ("Authorization: Bearer FAKEtokenFAKEtoken0123456789\n", b"FAKEtokenFAKEtoken0123456789"),
+                             ('{"client_secret": "FAKE_secret_0123456789"}\n', b"FAKE_secret_0123456789")):
+            self.rewrite(self.LOG, clean + line)
+            self.assert_refused(self.also_backup(), clean, secret)
+
+    def test_a_log_holding_a_value_from_jpmqs_is_refused(self) -> None:
+        self.put("MarcoSynegy/JPMQS.txt", "[FRED]\napi_key: fakefred0123456789\n\n[DataQuery]\n"
+                                          "client_secret = Zz-fake.secret/value!\nurl: https://example.invalid/x\n")
+        clean = "fetched FRED ok\n"
+        self.put(self.LOG, clean)
+        self.also_backup()
+        self.rewrite(self.LOG, clean + "debug: secret was Zz-fake.secret/value! oops\n")
+        res = self.also_backup()
+        self.assert_refused(res, clean, b"Zz-fake.secret/value!")
+        self.assertNotIn("MarcoSynegy/JPMQS.txt", self.latest()["files"])
+
+    def test_a_missing_or_unreadable_jpmqs_never_stops_the_run(self) -> None:
+        self.put(self.LOG, "fetched ok\n")
+        self.assertTrue(self.also_backup().complete)  # no JPMQS.txt
+        (self.cfg.home / "MarcoSynegy" / "JPMQS.txt").mkdir()  # a folder: reading it fails
+        self.rewrite(self.LOG, "fetched ok again\n")
+        res = self.also_backup()
+        self.assertTrue(res.complete, res.error)
+        self.assertEqual(res.refused, [])
+        self.assertEqual(self.latest()["files"][self.LOG][0], sha(b"fetched ok again\n"))
+
+    def test_a_large_log_is_scanned_across_its_chunk_edges(self) -> None:
+        clean = "x" * (SMALL * 3) + "\n"
+        self.put(self.LOG, clean)
+        with mock.patch.object(vault_backup, "CHUNK", 64):
+            self.also_backup()
+            leak = b"api_key=FAKEkey0123456789abcdef"
+            body = clean[:SMALL] + "z" * (64 - SMALL % 64 - 5) + leak.decode() + clean[SMALL:]  # across an edge
+            self.rewrite(self.LOG, body)
+            self.assert_refused(self.also_backup(), clean, leak)
+
+    def test_the_sync_skipped_files_of_normal_data_are_not_scanned(self) -> None:
+        self.put("MarcoSynegy/data/a.csv", "note,api_key=FAKEkey0123456789abcdef\n")  # data the sync carries anyway
+        with mock.patch.object(vault_backup, "possible_secret", side_effect=AssertionError("scanned")):
+            res = self.also_backup()
+        self.assertTrue(res.complete, res.error)
+        self.assertIn("MarcoSynegy/data/a.csv", self.latest()["files"])
 
     def test_the_shipped_list_keeps_the_benchmark_evidence_logs(self) -> None:
         from machine_sync.settings import VAULT_ALSO
@@ -551,6 +635,30 @@ class GitBundleTest(VaultCase):
         self.assertEqual(run(out, "rev-parse", "HEAD"), first)
         self.assertNotEqual(subprocess.run(["git", "-C", str(out), "symbolic-ref", "-q", "HEAD"]).returncode, 0)
         self.assertEqual((out / "code.py").read_text(), "x = 1\n")
+
+    def test_a_commit_only_a_detached_head_reaches_is_bundled_and_restored(self) -> None:
+        refs_before = run(self.repo, "for-each-ref")
+        run(self.repo, "checkout", "-q", "--detach")
+        self.commit("code.py", "x = 3\n", "made on a detached HEAD")
+        det = run(self.repo, "rev-parse", "HEAD")
+        self.assertEqual(run(self.repo, "for-each-ref", "--contains", det), "")  # no ref reaches it
+        self.run_backup()
+        entry = self.latest()["git"]["R"]
+        self.assertEqual((entry["head"], entry["detached"]), (det, [det]))
+        self.assertNotIn(det, entry["tips"].values())
+        out = self.restored()
+        self.assertEqual(run(out, "rev-parse", "HEAD"), det)
+        self.assertEqual((out / "code.py").read_text(), "x = 3\n")
+        self.assertNotIn("vault", run(out, "for-each-ref"))  # no ref of the vault's own left behind
+        self.commit("code.py", "x = 4\n", "a second detached commit")  # an increment on top of the detached one
+        det2 = run(self.repo, "rev-parse", "HEAD")
+        res = self.run_backup()
+        self.assertEqual(len(self.chain()), 2, (res.line(), self.latest()["git"]["R"]))
+        out = self.restored()
+        self.assertEqual(run(out, "rev-parse", "HEAD"), det2)
+        self.assertEqual((out / "code.py").read_text(), "x = 4\n")
+        self.assertEqual(run(self.repo, "for-each-ref"), refs_before)  # the PC's repo gets no ref from the vault
+        self.assertEqual(self.run_backup().bundles, 0)  # nothing new: no bundle
 
     def test_bundles_are_staged_inside_the_vaults_tmp_folder(self) -> None:
         seen = []

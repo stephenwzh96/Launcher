@@ -47,8 +47,12 @@ It is not a second sync: it never writes into the PC's folders except on an expl
   `refs/remotes/*` (GitHub's copy, moved by every fetch); the refs signature that decides "changed" uses the same
   filter, so a stash or a fetch alone makes no bundle. Bundles are staged in the vault's own `tmp\` folder, never on
   C:. `vault restore-git REPO --to DIR` rebuilds the repo (fetch each bundle in order, set every ref to its tip,
-  check out the branch, or `checkout --detach <sha>` for a detached HEAD; a detached commit no ref reaches is not in the
-  bundles, and then the first branch is checked out instead). Uncommitted files in a repo that are neither ignored nor committed are in neither the data
+  check out the branch, or `checkout --detach <sha>` for a detached HEAD). The commits detached HEADs are on go into
+  the bundles too (review V-2), so a commit no branch reaches is kept: as plain objects, and named `HEAD` in the
+  bundle (made from the worktree that has it checked out) when it is the only thing new, since a bundle needs one
+  named ref. No ref is added to the PC's repo, and restore leaves no ref of the vault's own behind (its temporary
+  `refs/vault-restore/*` refs are deleted). A snapshot made before this has no detached commits; restore then falls
+  back to the first branch when the commit is missing. Uncommitted files in a repo that are neither ignored nor committed are in neither the data
   set nor the bundles (by design: the data set is the ignored files).
 - **SQLite databases** (by their header, e.g. Curve's sfrcurve.db with a live WAL) are stored as a consistent copy
   made with SQLite's own backup API into the vault's `tmp\`; the copy is what is stored. The source is opened
@@ -92,7 +96,20 @@ written or deleted. A PC remembers the vault id it last used
    patterns]}; it starts with `*.log` under `MarcoSynegy/fxmgt/docs/theme1/benchmark_evidence/` (fetch/request logs
    cited as evidence), `MarcoSynegy/data/` and `MarcoSynegy/data_staging/`. A match still passes every other rule
    (skipped folders such as .git, .venv and logs; files still being written, locks and SQLite side files), and a
-   secret (JPMQS.txt, .env, keys, credentials, tokens) is never kept whatever the patterns say.
+   secret (JPMQS.txt, .env, keys, credentials, tokens) is never kept whatever the patterns say; one list of secret
+   names (`SECRET_NAMES`) serves the sync's skip rule and this check, and `config/local.yaml` stays out too.
+   **Content check** (review V-1): a file kept only through `VAULT_ALSO` is read and checked before it is stored,
+   and refused (the previous snapshot's version kept, the run line saying "refused: possible secret in <path>",
+   never the value) when it holds any value from this PC's `JPMQS.txt` (`VAULT_SECRET_SOURCES`: values after `=` or
+   `:`, or bare lines, of 12+ characters with no spaces and not URLs; read in memory by each run, never logged,
+   printed or stored; a missing or unreadable file only skips this part), an unredacted key-like parameter
+   (`api_key|apikey|access_token|client_secret|token|secret|password|key` then `=` or `:` and 16+ of
+   `[A-Za-z0-9_-]`, unless the value is a redaction marker such as REDACTED, xxxx or a placeholder), or
+   `Authorization: Bearer <20+ chars>`. The check streams large files with an overlap, and the sha256 stored is the
+   one of the bytes checked. A refused file is checked again every run. A log line such as `key=SOME_LONG_SERIES_ID`
+   is refused too (a false alarm costs only that file's newer version; widen the redaction list if it happens).
+   Not covered (review V-3): a skipped folder still wins, so logs inside a `logs/` folder stay out; evidence kept
+   in such a folder needs its own rule.
 3. Full sha256 per file, using a PC-side cache keyed by (path, size, mtime_ns) (`MachineSync\vault_hashes.json`), so
    only new or changed files are read.
 4. For each sha not in the vault: read, write to the open pack (or to `objects/` if large), checking the bytes
@@ -124,7 +141,9 @@ pack or object as it is (listed as "could not read") while the check goes on wit
 A damaged pack never costs its intact members: under the lock, every member that still checks out (read from its
 ZIP directory, or from the local headers when the directory is torn; a 1 MB read that fails for damage is read again
 in 4 KiB sectors and only the sectors that still fail are zero-filled, so a member is lost only when it lies on a bad
-sector, and a zero-filled member never passes its sha256) is copied into a new pack, sealed and checked,
+sector, and a zero-filled member never passes its sha256; review V-5: Windows may still read a larger area than
+4 KiB on a cache miss, so on the real drive the loss around a bad sector can be coarser than one sector) is copied
+into a new pack, sealed and checked,
 and only then is the old pack renamed `<id>.zip.bad` (kept, never deleted). The index is saved before that rename,
 without the old pack and listing it as set aside, so a drive pulled between the two never makes its damaged objects
 count as held again; the next run under the lock finishes the rename. When two packs claim one object (a salvage cut
