@@ -11,7 +11,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from config import RemindConfig, TaskConfig
-from elsewhere import Elsewhere, from_cycle, from_record, picked_up
+from elsewhere import Elsewhere, from_cycle, from_record, latest_record, picked_up
 from machine_sync.daily import record_claim
 from task_runner import TaskRunner
 
@@ -272,6 +272,24 @@ class ElsewhereCase(unittest.TestCase):
         self.assertIsNone(item["elsewhere"])
         self.assertEqual(item["record"]["state"], "done")
         self.assertEqual(item["record"]["text"], "Done at 15:07: MTFA GO, MTFB GO, MTFC GO")
+
+    def test_the_newest_record_from_any_pc_up_to_today(self) -> None:
+        """Sunday 13 Dec 2026: no record for today, the VPS ran to Thursday; a later date (a stray) and the
+        progress file are not a day's record."""
+        for t, verdict in (("2026-12-09", "GO"), ("2026-12-10", "HOLD"), ("2026-12-20", "GO")):
+            Path(str(self.records).format(t=t)).write_text(
+                json.dumps({"verdict": verdict, "finished": f"{t}T04:00:00+00:00"}), encoding="utf-8")
+        self.prog.write_text("{}", encoding="utf-8")
+        self.assertEqual(latest_record(self.sod(), "2026-12-11"),
+                         {"t": "2026-12-10", "verdict": "HOLD", "finished": "2026-12-10T04:00:00+00:00"})
+        self.assertIsNone(latest_record(self.sod(), "2026-12-08"))
+
+    def test_a_pc_that_never_ran_it_shows_the_newest_record_when_today_has_none(self) -> None:
+        Path(str(self.records).format(t="2026-11-19")).write_text(
+            json.dumps({"verdict": "GO", "finished": "2026-11-20T04:00:00+00:00"}), encoding="utf-8")
+        item = self.runner_on("desktop", None).status(NOW)["tasks"][0]
+        self.assertIsNone(item["record"])
+        self.assertEqual(item["last"]["t"], "2026-11-19")
 
     def test_the_cycle_says_which_trade_files_it_picked_up(self) -> None:
         folder = self.tmp / "data" / "book" / "ingested"

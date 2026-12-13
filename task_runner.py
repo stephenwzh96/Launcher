@@ -31,7 +31,7 @@ from pathlib import Path
 import machine_warning
 import progress
 import reminder
-from elsewhere import Elsewhere, hold_reason, picked_up, read_record, record_view
+from elsewhere import Elsewhere, hold_reason, latest_record, picked_up, read_record, record_view
 from config import AUTO_SWITCH, TaskConfig, claim_day_rule
 from machine_sync import claims as day_claims
 from machine_sync import runlock as sync_lock
@@ -763,12 +763,14 @@ class TaskRunner:
         - `record`: Start of Day's record for today's decision date (elsewhere.record_view), whoever wrote it;
         - `cycle`: the IBKR cycle of today's trade day from its database (elsewhere.from_cycle), with `books`, the
           trade files its run picked up (IBKR's ingest markers)."""
-        out: dict = {"record": None, "cycle": None}
+        out: dict = {"record": None, "cycle": None, "last": None}
         t = reminder.decision_date(today).isoformat()
         if task.remind and task.remind.record:
             doc = read_record(task, t)
             if doc:
                 out["record"] = {**record_view(doc, task), "t": t}
+            else:  # nothing for today yet: the newest day any PC ran, for "Last done"
+                out["last"] = latest_record(task, t)
         if task.elsewhere_cmd:
             day = self._day(task, now)
             view = self.elsewhere.view(task, day, today, machine or "this PC", now)

@@ -410,11 +410,27 @@ function stepState(t) {
   return r.state;  // running, failed, stopped, unknown
 }
 
+// No record for today yet: the newest day any PC ran (task_runner._today_here `last`), when it is newer than this
+// PC's own last run. Before (13 Dec 2026) a PC that had not run it since 20 Nov said "Last done 2026-11-20" while
+// the VPS had run every day to Thursday.
+function lastDone(t) {
+  const l = t.last;
+  const r = t.run;
+  if (!l || !l.finished || (r && r.state === "running")) return null;
+  if (r && r.started && new Date(r.started) >= new Date(l.finished)) return null;
+  const end = new Date(l.finished);  // the record's time is UTC; this PC's clock shows it local
+  const time = end.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  const day = end.toLocaleDateString("en-CA");
+  const at = day === new Date().toLocaleDateString("en-CA") ? time : `${day} ${time}`;
+  return `Last done for ${l.t}${l.verdict ? ` (${l.verdict})` : ""}, finished ${at}`;
+}
+
 function stateText(t) {
   const r = t.run;
   if (t.queued) return "Queued";
   if (away(t)) return away(t).text;
   if (today(t)) return todayText(t);
+  if (lastDone(t)) return lastDone(t);
   if (!r) return "Not run yet";
   const at = isToday(r.started) ? hhmm(r.started) : `${r.started.slice(0, 10)} ${hhmm(r.started)}`;
   const step = r.step ? `step ${r.step.k} of ${r.step.n}: ${r.step.title}` : "";

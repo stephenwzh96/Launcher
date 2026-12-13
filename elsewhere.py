@@ -50,6 +50,32 @@ def read_record(task: TaskConfig, t: str) -> dict | None:
     return doc if isinstance(doc, dict) else {}
 
 
+def latest_record(task: TaskConfig, before: str) -> dict | None:
+    """The newest Start of Day record for a decision date up to `before`, whichever PC wrote it: {"t", "verdict",
+    "finished"}, or None when there is none. On a day nobody has run yet (a weekend, or before the 09:30 start) a PC
+    that never ran it itself showed its own last run ("Last done 2026-11-20") while the VPS had run every day to
+    Thursday (Stephen, 13 Dec 2026)."""
+    newest = task.resolved_record("0000-00-00")
+    if newest is None or not newest.parent.exists():
+        return None
+    head, _, tail = newest.name.partition("0000-00-00")
+    dates = sorted(
+        (f.name[len(head):len(f.name) - len(tail)] for f in newest.parent.glob(f"{head}*{tail}")),
+        reverse=True)
+    for t in dates:
+        try:
+            date.fromisoformat(t)
+        except ValueError:
+            continue  # sod_progress.json and the like
+        if t > before:
+            continue
+        doc = read_record(task, t)
+        if doc:
+            return {"t": t, "verdict": str(doc.get("verdict") or "").upper() or None,
+                    "finished": doc.get("finished")}
+    return None
+
+
 def hold_reason(doc: dict) -> str | None:
     """Why a Start of Day record holds, in one line: its `reason` (Trend's `hold`), else the refused v1 panel's
     `v1.refused` (Trend DECISIONS 2026-11-29: refused v1 legs hold MTFA, MTFB and MTFC alike); None when it gives
