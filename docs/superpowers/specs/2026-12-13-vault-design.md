@@ -40,13 +40,15 @@ It is not a second sync: it never writes into the PC's folders except on an expl
 - **Git history as bundle chains** (review I-6, 13 Dec): per Git folder (a repo and its worktrees, e.g. Trend and
   Trend_v1, share one chain), a bundle is made only when its refs changed: the first one full, each later one an
   increment holding only what the previous tips lack (`git bundle create ... --not <previous tips>`); a new full
-  bundle after 30 links or 30 days. The snapshot records the chain ([sha256, size] in order), the refs' tips, the
-  checked-out branch and when the chain's full bundle was made. Bundled refs exclude `refs/stash` (a `git stash -a`
+  bundle after 30 links or 30 days. The snapshot records the chain ([sha256, size] in order), the refs' tips, what
+  each folder has checked out (each worktree its own: Trend on main, Trend_v1 on feat/macro-v1; a detached HEAD as
+  its commit sha) and when the chain's full bundle was made. Bundled refs exclude `refs/stash` (a `git stash -a`
   holds ignored files such as .env and JPMQS.txt), `refs/original/*` (filter-branch's copies of purged history) and
   `refs/remotes/*` (GitHub's copy, moved by every fetch); the refs signature that decides "changed" uses the same
   filter, so a stash or a fetch alone makes no bundle. Bundles are staged in the vault's own `tmp\` folder, never on
   C:. `vault restore-git REPO --to DIR` rebuilds the repo (fetch each bundle in order, set every ref to its tip,
-  check out the branch). Uncommitted files in a repo that are neither ignored nor committed are in neither the data
+  check out the branch, or `checkout --detach <sha>` for a detached HEAD; a detached commit no ref reaches is not in the
+  bundles, and then the first branch is checked out instead). Uncommitted files in a repo that are neither ignored nor committed are in neither the data
   set nor the bundles (by design: the data set is the ignored files).
 - **SQLite databases** (by their header, e.g. Curve's sfrcurve.db with a live WAL) are stored as a consistent copy
   made with SQLite's own backup API into the vault's `tmp\`; the copy is what is stored. The source is opened
@@ -86,6 +88,11 @@ written or deleted. A PC remembers the vault id it last used
 1. Find the vault; take its lock (refuse if held and fresh).
 2. List the data set with the sync's own rules (`data_files`), so the vault and the sync agree on what is data and
    secrets (JPMQS.txt, .env, keys) never reach the drive. Skip files changed in the last `STABLE_S` (being written).
+   Plus `VAULT_ALSO` (settings): files the vault keeps although the sync skips them, as {path prefix from home: [name
+   patterns]}; it starts with `*.log` under `MarcoSynegy/fxmgt/docs/theme1/benchmark_evidence/` (fetch/request logs
+   cited as evidence), `MarcoSynegy/data/` and `MarcoSynegy/data_staging/`. A match still passes every other rule
+   (skipped folders such as .git, .venv and logs; files still being written, locks and SQLite side files), and a
+   secret (JPMQS.txt, .env, keys, credentials, tokens) is never kept whatever the patterns say.
 3. Full sha256 per file, using a PC-side cache keyed by (path, size, mtime_ns) (`MachineSync\vault_hashes.json`), so
    only new or changed files are read.
 4. For each sha not in the vault: read, write to the open pack (or to `objects/` if large), checking the bytes

@@ -26,7 +26,7 @@ from pathlib import Path
 from .data_files import data_files, is_sqlite
 from .gitops import git
 from .settings import (STABLE_S, VAULT_BUDGET_MIN, VAULT_CHAIN_MAX, VAULT_EVERY_H, VAULT_FORMAT, VAULT_FULL_DAYS,
-                       VAULT_RETRY_MIN, VAULT_VERIFY_DAYS, VAULT_VERIFY_SAMPLE, VAULT_WARN_DAYS, Settings)
+                       VAULT_ALSO, VAULT_RETRY_MIN, VAULT_VERIFY_DAYS, VAULT_VERIFY_SAMPLE, VAULT_WARN_DAYS, Settings)
 from .vault import (CHUNK, SourceChanged, Vault, VaultError, check_manifest, find_vault, human, init_vault,
                     vault_dir)
 
@@ -244,6 +244,16 @@ def repo_refs(repo: Path) -> dict[str, str] | None:
     return refs
 
 
+def repo_head(repo: Path) -> str | None:
+    """What this folder has checked out: its branch ("refs/heads/..."), or the commit sha of a detached HEAD; None
+    when Git cannot tell (an unborn branch)."""
+    branch = git(repo, "symbolic-ref", "-q", "HEAD", timeout=60).stdout.strip()
+    if branch:
+        return branch
+    done = git(repo, "rev-parse", "-q", "--verify", "HEAD^{commit}", timeout=60)
+    return (done.stdout.strip() or None) if done.returncode == 0 else None
+
+
 def refs_signature(refs: dict[str, str]) -> str:
     return hashlib.sha256("\n".join(f"{o} {r}" for r, o in sorted(refs.items())).encode()).hexdigest()
 
@@ -287,7 +297,8 @@ def _chain_ok(entry, vault: Vault) -> bool:
 
 def restore_git(vault: Vault, entry: dict, to_dir: Path) -> None:
     """Rebuild a repo from its chain of bundles: a new repo at to_dir, each bundle fetched in order, every ref set to
-    the snapshot's tips, and the branch HEAD named checked out."""
+    the snapshot's tips, and what the folder had checked out: its branch, or its detached commit (`checkout --detach`;
+    the first branch when the bundles lack that commit, as a detached commit no ref reaches is not bundled)."""
     to_dir = Path(to_dir)
     if not isinstance(entry, dict) or not entry.get("chain"):
         raise VaultError("this snapshot holds no bundle chain for that repo (made by an older tool?)")
@@ -308,8 +319,14 @@ def restore_git(vault: Vault, entry: dict, to_dir: Path) -> None:
             git(to_dir, "update-ref", "-d", ref, check=True)
     finally:
         shutil.rmtree(work, ignore_errors=True)
+    head = entry.get("head")
+    if (isinstance(head, str) and not head.startswith("refs/")
+            and git(to_dir, "cat-file", "-e", f"{head}^{{commit}}").returncode == 0):
+        # a detached HEAD (recorded as its commit), when the bundles hold that commit
+        git(to_dir, "-c", "advice.detachedHead=false", "checkout", "-q", "--detach", head, check=True)
+        return
     heads = sorted(r for r in entry["tips"] if r.startswith("refs/heads/"))
-    head = entry.get("head") if entry.get("head") in entry["tips"] else (heads[0] if heads else None)
+    head = head if head in entry["tips"] else (heads[0] if heads else None)
     if head:
         git(to_dir, "symbolic-ref", "HEAD", head, check=True)
         git(to_dir, "reset", "--hard", "-q", check=True)
@@ -396,7 +413,7 @@ def _backup_files(cfg: Settings, vault: Vault, now: float, deadline: float | Non
     known: dict = cache["files"]
     out: dict[str, list] = {}
     since_save, saved_at = 0, clock()
-    for rel, path in sorted(data_files(cfg, strict=True).items()):
+    for rel, path in sorted(data_files(cfg, strict=True, also=VAULT_ALSO).items()):
         if deadline is not None and clock() > deadline:
             return None
         since_save += 1
@@ -481,8 +498,9 @@ def _backup_git(cfg: Settings, vault: Vault, now: float, deadline: float | None,
         if deadline is not None and clock() > deadline:
             return None
         key = common_dir(path)
-        if key in groups:
-            out[name] = groups[key]
+        head = repo_head(path)
+        if key in groups:  # a worktree of a repo already bundled: the same chain, its own checked-out branch
+            out[name] = {**groups[key], "head": head}
             continue
         old = prev["git"].get(name)
         if not _chain_ok(old, vault):
@@ -492,10 +510,10 @@ def _backup_git(cfg: Settings, vault: Vault, now: float, deadline: float | None,
         refs = repo_refs(path)
         if not refs:
             if old is not None:
-                out[name] = groups[key] = old
+                groups[key] = old
+                out[name] = {**old, "head": head}
             continue
         sig = refs_signature(refs)
-        head = git(path, "symbolic-ref", "-q", "HEAD").stdout.strip() or None
         if old is not None and old.get("sig") == sig:
             entry = {**old, "head": head}
         else:
@@ -520,7 +538,8 @@ def _backup_git(cfg: Settings, vault: Vault, now: float, deadline: float | None,
             except RuntimeError as err:
                 res.unreadable.append(f"git {name} ({err})")
                 if old is not None:
-                    out[name] = groups[key] = old
+                    groups[key] = old
+                    out[name] = {**old, "head": head}
                 continue
             entry = {"chain": chain, "tips": refs, "sig": sig, "head": head, "full_at": full_at}
         out[name] = groups[key] = cache["bundles"][key] = entry

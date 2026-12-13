@@ -54,6 +54,14 @@ VAULT_VERIFY_DAYS, VAULT_VERIFY_SAMPLE = 7, 2.0  # a completed backup re-reads a
 VAULT_KIND = "machine_sync_vault"  # VAULT.json's marker: only a MachineSyncVault folder carrying it is a vault
 VAULT_MIN_FREE = 1 << 30  # a run stops (cleanly) rather than leave the vault's drive with less free space than this
 VAULT_CHAIN_MAX, VAULT_FULL_DAYS = 30, 30  # a repo's bundles: a full one after 30 increments or 30 days
+# Files the vault keeps although the sync leaves them on their PC: path prefix (from home) -> file name patterns.
+# Every other rule still applies (skipped folders such as .git/.venv/logs, files still being written), and a secret
+# (JPMQS.txt, .env, keys, credentials) is never kept whatever the pattern says.
+VAULT_ALSO: dict[str, list[str]] = {
+    "MarcoSynegy/fxmgt/docs/theme1/benchmark_evidence/": ["*.log"],  # fetch/request logs cited as evidence
+    "MarcoSynegy/data/": ["*.log"],
+    "MarcoSynegy/data_staging/": ["*.log"],
+}
 
 
 def syncthing_folders(home: Path, localappdata: str | Path | None) -> tuple[Path, ...]:

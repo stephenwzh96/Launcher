@@ -369,6 +369,61 @@ class SecretsTest(VaultCase):
                 self.assertNotIn(b"SECRET", raw, p)
 
 
+class AlsoTest(VaultCase):
+    """VAULT_ALSO: files the vault keeps although the sync skips them."""
+    ALSO = {"MarcoSynegy/fxmgt/docs/evidence/": ["*.log", "*"], "MarcoSynegy/data/": ["*.log"]}
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.cfg = Settings(home=self.cfg.home, machine="desktop", repos=(), plain_roots={"MarcoSynegy": []})
+
+    def put(self, rel: str, text: str = "x\n") -> None:
+        p = self.cfg.home / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+
+    def test_listed_logs_are_kept_and_nothing_secret_or_skipped_is(self) -> None:
+        keep = ["MarcoSynegy/fxmgt/docs/evidence/requests.log", "MarcoSynegy/fxmgt/docs/evidence/sub/FETCH.LOG",
+                "MarcoSynegy/data/fx/raw/fetch.log"]
+        never = ["MarcoSynegy/fxmgt/docs/evidence/JPMQS.txt", "MarcoSynegy/fxmgt/docs/evidence/.env",
+                 "MarcoSynegy/fxmgt/docs/evidence/api.key", "MarcoSynegy/fxmgt/docs/evidence/credentials_x.json",
+                 "MarcoSynegy/fxmgt/docs/evidence/run.log.tmp", "MarcoSynegy/fxmgt/docs/evidence/a.db-wal",
+                 "MarcoSynegy/fxmgt/docs/evidence/.venv/x.log", "MarcoSynegy/data/logs/run.log",
+                 "MarcoSynegy/data/.git/x.log", "MarcoSynegy/other/run.log"]
+        for rel in keep + never:
+            self.put(rel, f"SECRET {rel}\n" if rel in never else "ok\n")
+        from machine_sync.data_files import data_files
+        self.assertEqual(sorted(set(data_files(self.cfg, also=self.ALSO)) & set(keep + never)), sorted(keep))
+        self.assertEqual(set(data_files(self.cfg)) & set(keep + never), set())  # the sync itself keeps none
+        with mock.patch.object(vault_backup, "VAULT_ALSO", self.ALSO):
+            self.assertTrue(self.run_backup().complete)
+        self.assertEqual(sorted(set(self.latest()["files"]) & set(keep + never)), sorted(keep))
+        for p in self.vault.path.rglob("*"):
+            if p.is_file():
+                raw = p.read_bytes()
+                if p.suffix == ".zip":
+                    with zipfile.ZipFile(p) as zf:
+                        raw += b"".join(zf.read(n) for n in zf.namelist())
+                self.assertNotIn(b"SECRET", raw, p)
+
+    def test_a_repos_ignored_files_use_paths_from_home(self) -> None:
+        from machine_sync.data_files import skipped
+        also = {"R/docs/": ["*.log"]}
+        self.assertFalse(skipped("docs/a.log", also, "R/"))
+        self.assertTrue(skipped("docs/a.log", also, "S/"))
+        self.assertTrue(skipped("docs/a.log"))
+        self.assertTrue(skipped("docs/JPMQS.txt", {"R/docs/": ["*"]}, "R/"))
+
+    def test_the_shipped_list_keeps_the_benchmark_evidence_logs(self) -> None:
+        from machine_sync.settings import VAULT_ALSO
+        self.put("MarcoSynegy/fxmgt/docs/theme1/benchmark_evidence/x/requests.log")
+        self.put("MarcoSynegy/fxmgt/docs/theme1/benchmark_evidence/JPMQS.txt", "SECRET\n")
+        self.assertTrue(self.run_backup().complete)
+        self.assertIn("MarcoSynegy/fxmgt/docs/theme1/benchmark_evidence/x/requests.log", self.latest()["files"])
+        self.assertNotIn("MarcoSynegy/fxmgt/docs/theme1/benchmark_evidence/JPMQS.txt", self.latest()["files"])
+        self.assertIn("MarcoSynegy/data_staging/", VAULT_ALSO)
+
+
 class GitBundleTest(VaultCase):
     def setUp(self) -> None:
         super().setUp()
@@ -474,6 +529,28 @@ class GitBundleTest(VaultCase):
         self.assertEqual(res.bundles, 1)
         git = self.latest()["git"]
         self.assertEqual(git["R"]["chain"], git["R_wt"]["chain"])
+
+    def test_each_worktree_keeps_its_own_checked_out_branch(self) -> None:
+        run(self.repo, "worktree", "add", str(self.cfg.home / "R_wt"), "-b", "feat")
+        self.cfg = Settings(home=self.cfg.home, machine="desktop", repos=("R", "R_wt"), plain_roots={"Data": []})
+        for _ in range(2):  # the first run bundles; the second finds the refs unchanged
+            self.run_backup()
+            git = self.latest()["git"]
+            self.assertEqual(git["R"]["head"], "refs/heads/main")
+            self.assertEqual(git["R_wt"]["head"], "refs/heads/feat")
+        self.assertEqual(run(self.restored("R_wt"), "symbolic-ref", "HEAD"), "refs/heads/feat")
+        self.assertEqual(run(self.restored("R"), "symbolic-ref", "HEAD"), "refs/heads/main")
+
+    def test_a_detached_head_is_recorded_as_its_commit_and_restored_detached(self) -> None:
+        first = run(self.repo, "rev-parse", "HEAD")
+        self.commit("code.py", "x = 2\n", "second")
+        run(self.repo, "checkout", "-q", "--detach", first)
+        self.run_backup()
+        self.assertEqual(self.latest()["git"]["R"]["head"], first)
+        out = self.restored()
+        self.assertEqual(run(out, "rev-parse", "HEAD"), first)
+        self.assertNotEqual(subprocess.run(["git", "-C", str(out), "symbolic-ref", "-q", "HEAD"]).returncode, 0)
+        self.assertEqual((out / "code.py").read_text(), "x = 1\n")
 
     def test_bundles_are_staged_inside_the_vaults_tmp_folder(self) -> None:
         seen = []

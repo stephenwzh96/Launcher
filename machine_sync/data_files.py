@@ -5,6 +5,7 @@ still being written (`.staging` folders, `.tmp`/`.partial`/`.part` files and fol
 credentials) is a secret like `.env`: it stays on its PC."""
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import os
 import re
@@ -22,6 +23,12 @@ SKIP_DIRS = {".git", ".venv", "venv", "env", "ENV", ".venv-ib", "node_modules", 
 # same PC recovers or deletes them, and on another PC one would only be put back over a missing file
 # files (and folders) a job is still writing: half a file must never reach the other PC
 TEMP_SUFFIX = (".tmp", ".partial", ".part")
+# secrets: never data, and never kept by the vault whatever its VAULT_ALSO patterns say
+SECRET_FILE = re.compile(r"""(?ix)^(
+    \.env(\..*)? | .*\.env | token\.json | credentials.*\.json | secrets?\.toml | .*\.(pem|key|pfx|p12) | jpmqs\.txt
+)$""")
+# files still being written, the tools' own temp copies, locks and SQLite side files: never kept by the vault either
+WRITING_FILE = re.compile(r"(?i)^.*(\.(tmp|partial|part|tsync-tmp|msync-tmp|lock)|-wal|-shm|-journal)$|^~syncthing~.*$")
 SKIP_FILE = re.compile(r"""(?ix)^(
     \.env(\..*)? | .*\.env | token\.json | credentials.*\.json | secrets?\.toml | .*\.(pem|key|pfx|p12)
   | jpmqs\.txt
@@ -50,17 +57,31 @@ SQLITE_HEADER = b"SQLite format 3\x00"
 LOG_RECORDS = re.compile(r"(^|/)data/logs/sod_\d{4}-\d{2}-\d{2}\.json$")
 
 
-def skipped(rel: str) -> bool:
+def _also_kept(full: str, name: str, also: dict[str, list[str]] | None) -> bool:
+    """`full` (from home) is one of the vault's extra files (VAULT_ALSO): under a listed prefix, its name matching a
+    listed pattern (any case), and neither a secret nor a file still being written."""
+    if not also or SECRET_FILE.match(name) or WRITING_FILE.match(name):
+        return False
+    low, low_name = full.lower(), name.lower()
+    return any(low.startswith(prefix.lower()) and any(fnmatch.fnmatchcase(low_name, pat.lower()) for pat in pats)
+               for prefix, pats in also.items())
+
+
+def skipped(rel: str, also: dict[str, list[str]] | None = None, prefix: str = "") -> bool:
+    """`rel` is not data. `also` (the vault's VAULT_ALSO) keeps some files the sync skips; `prefix` makes `rel` a
+    path from home for it."""
     norm = rel.replace("\\", "/")
     if LOG_RECORDS.search(norm):
         return False
     parts = norm.split("/")
     if any(p == ".." or _skipped_dir(p) for p in parts[:-1]):
         return True
+    if _also_kept(prefix + norm, parts[-1], also):
+        return False
     return bool(SKIP_FILE.match(parts[-1])) or norm.lower().endswith(SKIP_SUFFIX)
 
 
-def _walk(root: Path, base: Path):
+def _walk(root: Path, base: Path, also: dict[str, list[str]] | None = None, prefix: str = ""):
     for dirpath, dirnames, filenames in os.walk(root):
         if "PG_VERSION" in filenames:  # a PostgreSQL data folder: live database files are never copied
             dirnames[:] = []
@@ -69,7 +90,7 @@ def _walk(root: Path, base: Path):
         dirnames[:] = [d for d in dirnames if d == "logs" or not _skipped_dir(d)]
         for name in filenames:
             rel = (Path(dirpath) / name).relative_to(base).as_posix()
-            if not skipped(rel):
+            if not skipped(rel, also, prefix):
                 yield rel
 
 
@@ -82,9 +103,10 @@ def _in_pg_folder(path: Path, stop: Path) -> bool:
     return False
 
 
-def data_files(cfg: Settings, strict: bool = False) -> dict[str, Path]:
+def data_files(cfg: Settings, strict: bool = False, also: dict[str, list[str]] | None = None) -> dict[str, Path]:
     """Relative POSIX path (from home) -> absolute path, for every data file on this PC. `strict` (the vault): a
-    repo whose files Git cannot list raises RuntimeError, rather than leaving its data out."""
+    repo whose files Git cannot list raises RuntimeError, rather than leaving its data out. `also` (the vault's
+    VAULT_ALSO): files kept although the sync skips them."""
     found: dict[str, Path] = {}
     for repo in cfg.repos:
         root = cfg.repo_path(repo)
@@ -102,16 +124,17 @@ def data_files(cfg: Settings, strict: bool = False) -> dict[str, Path]:
                 name = entry.rstrip("/").split("/")[-1]
                 if _skipped_dir(name) and name != "logs":  # a logs folder is walked for its Start of Day records only
                     continue
-                rels = _walk(root / entry, root)
+                rels = _walk(root / entry, root, also, f"{repo}/")
             else:
-                rels = [entry] if not skipped(entry) and not _in_pg_folder(root / entry, root) else []
+                rels = ([entry] if not skipped(entry, also, f"{repo}/") and not _in_pg_folder(root / entry, root)
+                        else [])
             for rel in rels:
                 if rel not in tracked:
                     found[f"{repo}/{rel}"] = root / rel
     for top, exclude in cfg.plain_roots.items():
         root = cfg.home / top
         if root.exists():
-            for rel in _walk(root, cfg.home):
+            for rel in _walk(root, cfg.home, also):
                 if not any(rel.startswith(f"{top}/{x}/") for x in exclude):
                     found[rel] = cfg.home / rel
     return found
