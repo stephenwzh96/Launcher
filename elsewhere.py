@@ -19,7 +19,7 @@ import json
 import subprocess
 import threading
 import time
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import progress
 import reminder
@@ -28,6 +28,8 @@ from config import TaskConfig
 STALE_MIN = 15  # a progress file not written for this long is no longer news of a live run (Machine sync: 5 min)
 STEP_STALE_MIN = 30  # a cycle between steps this long has stopped: a run moves on within minutes
 CMD_TTL_S = 60
+LAST_TTL_S = 600  # the newest past cycle changes once a day
+LAST_BACK_DAYS = 10  # a long weekend plus holidays
 CMD_TIMEOUT_S = 45
 NO_WINDOW = 0x08000000  # Windows: no console flashes up for the background command
 REASON_MAX = 240  # a HOLD's why on the page; the record keeps it whole
@@ -262,6 +264,47 @@ class Elsewhere:
         if hit is None:
             return {"holder": holder, "state": "todo", "text": f"Checking the {holder}'s run…"}
         return {**hit[1], "holder": holder}
+
+    def last_cycle(self, task: TaskConfig, day: str, wait: bool = False) -> dict | None:
+        """The newest cycle before trade day `day` in the shared database, whichever PC ran it: {"t", "verdict",
+        "finished"} for the page's "Last done", None while it is being read or when none is found. On a day with no
+        cycle yet (a weekend, or before 15:00) a PC that had not run the cycle itself since 20 Nov said "Last done
+        2026-11-20" while the VPS ran it every night (Stephen, 13 Dec 2026). Read in the background, kept LAST_TTL_S."""
+        key = (task.id, f"before {day}")
+        with self.lock:
+            hit = self.cache.get(key)
+            fresh = hit is not None and time.monotonic() - hit[0] < LAST_TTL_S
+            start = not fresh and key not in self.busy
+            if start:
+                self.busy.add(key)
+        if start:
+            if wait:
+                self._read_last(task, day, key)
+            else:
+                threading.Thread(target=self._read_last, args=(task, day, key), daemon=True).start()
+        with self.lock:
+            hit = self.cache.get(key)
+        return hit[1] if hit else None
+
+    def _read_last(self, task: TaskConfig, day: str, key: tuple[str, str]) -> None:
+        found = None
+        try:
+            for back in range(1, LAST_BACK_DAYS + 1):
+                d = (date.fromisoformat(day) - timedelta(days=back)).isoformat()
+                out = self.run(task.resolved_elsewhere_cmd(d), str(task.resolved_cwd()))
+                lines = [ln for ln in (out or "").splitlines() if ln.strip()]
+                c = json.loads(lines[-1]).get("cycle") if lines else None
+                if c:
+                    step, status = c.get("step") or "", c.get("status") or ""
+                    verdict = ("done" if status == "done" and step == "report"
+                               else "halted" if status == "halted" else f"{status} at {step}")
+                    found = {"t": d, "verdict": verdict, "finished": c.get("updated_at")}
+                    break
+        except Exception:  # noqa: BLE001 - the page keeps this PC's own history; the next look tries again
+            found = None
+        with self.lock:
+            self.cache[key] = (time.monotonic(), found)
+            self.busy.discard(key)
 
     def _refresh(self, task: TaskConfig, day: str, holder: str, key: tuple[str, str]) -> None:
         try:

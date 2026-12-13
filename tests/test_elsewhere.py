@@ -291,6 +291,31 @@ class ElsewhereCase(unittest.TestCase):
         self.assertIsNone(item["record"])
         self.assertEqual(item["last"]["t"], "2026-11-19")
 
+    def test_the_newest_past_cycle_from_the_database(self) -> None:
+        """Sunday 13 Dec 2026: no cycle on 13 or 12 Dec; the 11th's is done."""
+        asked = []
+
+        def run(cmd, cwd):
+            d = cmd[cmd.index("--day") + 1]
+            asked.append(d)
+            cycle = {"step": "report", "status": "done", "updated_at": "2026-12-11T04:01:56+00:00"} \
+                if d == "2026-12-11" else None
+            return json.dumps({"day": d, "cycle": cycle})
+
+        ew = Elsewhere(run=run)
+        self.assertEqual(ew.last_cycle(self.cycle(), "2026-12-13", wait=True),
+                         {"t": "2026-12-11", "verdict": "done", "finished": "2026-12-11T04:01:56+00:00"})
+        self.assertEqual(asked, ["2026-12-12", "2026-12-11"])
+        self.assertEqual(ew.last_cycle(self.cycle(), "2026-12-13")["t"], "2026-12-11")  # cached
+        self.assertEqual(asked, ["2026-12-12", "2026-12-11"])
+
+    def test_no_past_cycle_or_a_failed_read_is_none(self) -> None:
+        self.assertIsNone(Elsewhere(run=lambda c, w: '{"cycle": null}').last_cycle(self.cycle(), "2026-12-13", wait=True))
+
+        def boom(cmd, cwd):
+            raise RuntimeError("down")
+        self.assertIsNone(Elsewhere(run=boom).last_cycle(self.cycle(), "2026-12-13", wait=True))
+
     def test_the_cycle_says_which_trade_files_it_picked_up(self) -> None:
         folder = self.tmp / "data" / "book" / "ingested"
         folder.mkdir(parents=True)

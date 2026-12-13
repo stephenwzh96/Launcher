@@ -777,6 +777,8 @@ class TaskRunner:
             if view and view.get("state") != "todo":
                 dt = reminder.decision_date(date.fromisoformat(day)).isoformat()
                 out["cycle"] = {**view, "books": picked_up(task, dt), "t": dt}
+            else:  # no cycle for today yet: the newest night any PC ran, for "Last done"
+                out["last"] = self.elsewhere.last_cycle(task, day)
         return out
 
     def status(self, now: datetime | None = None) -> dict:

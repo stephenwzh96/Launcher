@@ -410,7 +410,7 @@ function stepState(t) {
   return r.state;  // running, failed, stopped, unknown
 }
 
-// No record for today yet: the newest day any PC ran (task_runner._today_here `last`), when it is newer than this
+// No record or cycle for today yet: the newest day any PC ran (task_runner._today_here `last`), when it is newer than this
 // PC's own last run. Before (13 Dec 2026) a PC that had not run it since 20 Nov said "Last done 2026-11-20" while
 // the VPS had run every day to Thursday.
 function lastDone(t) {
@@ -422,7 +422,7 @@ function lastDone(t) {
   const time = end.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
   const day = end.toLocaleDateString("en-CA");
   const at = day === new Date().toLocaleDateString("en-CA") ? time : `${day} ${time}`;
-  return `Last done for ${l.t}${l.verdict ? ` (${l.verdict})` : ""}, finished ${at}`;
+  return `Last done for ${l.t}${l.verdict && l.verdict !== "done" ? ` (${l.verdict})` : ""}, finished ${at}`;
 }
 
 function stateText(t) {
