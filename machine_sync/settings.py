@@ -23,6 +23,23 @@ LAUNCHER_REPO = "Marco/launcher"  # tasks.yaml and this tool: on the daily tasks
 # marcosynergy folder also synced"): the Macrosynergy/JPMaQS library, cached data and the shadow legs, about 6 GB; its
 # .venv and nested .git folders stay on each PC, and its DataQuery credentials file never leaves it (data_files)
 DEFAULT_PLAIN_ROOTS = {"FXMGT": ["JPMQFX01_build"], "MarcoSynegy": []}
+# Roots one PC owns (Stephen, 15 Dec 2026: "stop syncing for anything from Macro Synergy folder as the desktop PC is
+# working on it ... keep the daily cycle or any related files untouched"; spec 2026-12-15-marcosynegy-desktop-only.md).
+# writer: the only PC whose changes under the root are sent; the others take its versions and never send their own.
+# share: the only files of the root that are sync data (prefix from the root -> name patterns, any case): the code
+# Trend's v1 engine compares and installs from (tools/v1_engine.py: CODE_DIRS shadow/analysis, CODE_SUFFIXES). The
+# rest of the root stays on the writer (its vault still keeps all of it) and leaves the sync without a deletion.
+# A root with no entry syncs as before. Meridian's published files later: add "data/meridian/published/": ["*"].
+CODE_PATTERNS = ["*.py", "*.json", "*.yaml", "*.yml", "*.toml", "*.cfg"]
+ROOT_RULES: dict[str, dict] = {
+    "MarcoSynegy": {
+        "writer": "desktop",
+        "share": {"shadow/": CODE_PATTERNS, "analysis/": CODE_PATTERNS},
+    },
+}
+HOLDINGS_EVERY_MIN = 60  # the writer re-lists (and re-hashes what changed in) a ruled root at most this often ...
+HOLDINGS_REWRITE_H = 12  # ... and rewrites its holdings manifest when it changed, or at least this often
+CLEAN_MANIFEST_MAX_H = 48  # clean-root --apply refuses a writer's manifest older than this
 OUTBOX_NAMES = {"laptop": "TripSync", "desktop": "DesktopSync", "vps": "VpsSync"}  # laptop: the trip sync's folder
 
 INTERVAL_MIN = 5
@@ -96,6 +113,7 @@ class Settings:
     machine: str
     repos: tuple[str, ...] = DEFAULT_REPOS
     plain_roots: dict[str, list[str]] = field(default_factory=lambda: dict(DEFAULT_PLAIN_ROOTS))
+    root_rules: dict[str, dict] = field(default_factory=lambda: dict(ROOT_RULES))  # see ROOT_RULES
     syncthing_folders: tuple[Path, ...] = ()  # this PC's own Syncthing folders (see syncthing_folders())
 
     def __post_init__(self) -> None:

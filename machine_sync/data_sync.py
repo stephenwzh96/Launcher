@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import NOTE_FORMAT
-from .data_files import data_files, hash_file, is_sqlite, skipped, sqlite_open
+from .data_files import data_files, hash_file, is_sqlite, not_shared, one_way, skipped, sqlite_open, writer_of
 from .gitops import git
 from .settings import (BACKUP_DAYS, BRAKE_DAY_FRACTION, BRAKE_DAY_MIN, BRAKE_FRACTION, BRAKE_MIN,
                        CHECKPOINT_FILES, CHECKPOINT_S, FORGET_AFTER_DAYS, MACHINES, RELAY_AFTER_H, STABLE_S,
@@ -61,8 +61,10 @@ def load_state(cfg: Settings) -> dict:
         state = json.loads((cfg.sync_dir / "state.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         state = {}
+    # held_local: path -> [size, mtime_ns, hash] of a local change under a root this PC does not write (ROOT_RULES):
+    # never a version of its own, replaced (a copy kept in backup) by the writer's next version
     for key, empty in (("files", {}), ("outbox", {}), ("clashes", []), ("unstable", []), ("missing", {}),
-                       ("errors", [])):
+                       ("errors", []), ("held_local", {})):
         state.setdefault(key, empty)
     for e in state["files"].values():  # state written before version vectors
         if "vv" not in e:
@@ -265,6 +267,12 @@ def _root_of(cfg: Settings, rel: str) -> Path | None:
     return cfg.home / top if top in cfg.plain_roots else None
 
 
+def _not_data(cfg: Settings, rel: str) -> bool:
+    """Not sync data on this PC: the skip rules, or under a ruled root but not one of its shared files (ROOT_RULES).
+    Either way a path that stops being data is forgotten, never recorded as a deletion."""
+    return skipped(rel) or not_shared(cfg.root_rules, rel)
+
+
 # ----------------------------------------------------------------- scan this PC
 def _tombstone_done(e: dict, peer_raws: list, now: float) -> bool:
     """A deletion can leave the note: TOMBSTONE_DAYS old and every other PC that has joined shows the path deleted
@@ -318,18 +326,24 @@ def scan(cfg: Settings, state: dict, now: float, frozen_repos: set[str] = frozen
     """Record this PC's changes. A file still being written (changed in the last STABLE_S seconds) or unreadable is
     left for a later run. A file is deleted only when it has been missing on two runs at least STABLE_S apart (a
     job rewriting its output folder is not a deletion), and never in a repo a daily task is using right now."""
-    files = data_files(cfg)
+    files = data_files(cfg, shared_only=True)
     readable, unknown = joined_peers(state, peer_notes or {}, now)
     peer_files = [(n.get("files") or {}) for n in readable.values()]
-    peer_versions = _peer_versions(readable)
+    peer_versions = _peer_versions(readable, cfg)
     entries, unstable, errors, missing = state["files"], [], [], state["missing"]
+    held = state.setdefault("held_local", {})
+    for rel in [r for r in held if r not in files]:
+        held.pop(rel)  # gone here, or no longer data
     for rel, path in files.items():
         missing.pop(rel, None)
         try:
             st = path.stat()
             e = entries.get(rel)
             if e and not e["del"] and e["size"] == st.st_size and e["mt"] == st.st_mtime_ns:
+                held.pop(rel, None)
                 continue
+            if (h_l := held.get(rel)) and h_l[0] == st.st_size and h_l[1] == st.st_mtime_ns:
+                continue  # the same local change as last run
             if now - st.st_mtime < STABLE_S:
                 unstable.append(rel)
                 continue
@@ -340,10 +354,17 @@ def scan(cfg: Settings, state: dict, now: float, frozen_repos: set[str] = frozen
             continue
         if e and not e["del"] and e["h"] == h:
             e["size"], e["mt"] = st.st_size, st.st_mtime_ns
+            held.pop(rel, None)
             continue
         if taken := _unrecorded_take(e, h, st.st_mtime, peer_versions.get(rel, [])):
             entries[rel] = {"h": h, "t": taken["t"], "m": taken["m"], "vv": dict(taken["vv"]), "del": False,
                             "size": st.st_size, "mt": st.st_mtime_ns}
+            held.pop(rel, None)
+            continue
+        if one_way(cfg, rel):
+            # a change made here under a root another PC writes (ROOT_RULES): never a version, never sent; the
+            # writer's next version replaces it, this copy kept in backup as a clash would be
+            held[rel] = [st.st_size, st.st_mtime_ns, h]
             continue
         # a change's time is when the file was written (never ahead of now), not when a scan first saw it: on 12 Dec
         # 2026 a PC that scanned its 8 Dec export late stamped it 11 Dec 23:44 and it won the clash over the 11 Dec export.
@@ -353,7 +374,7 @@ def scan(cfg: Settings, state: dict, now: float, frozen_repos: set[str] = frozen
         entries[rel] = {"h": h, "t": stamp, "m": cfg.machine, "vv": vv, "del": False,
                         "size": st.st_size, "mt": st.st_mtime_ns}
     for rel, e in list(entries.items()):
-        if skipped(rel):  # no longer data by this PC's rules (a rule added since): forgotten, never a deletion
+        if _not_data(cfg, rel):  # no longer data by this PC's rules (a rule added since): forgotten, never a deletion
             del entries[rel]
             missing.pop(rel, None)
             continue
@@ -368,6 +389,12 @@ def scan(cfg: Settings, state: dict, now: float, frozen_repos: set[str] = frozen
             continue  # a whole repo or folder missing, or a repo in use by a daily task: never deletions
         if (cfg.home / rel).exists():
             del entries[rel]  # still here but no longer data (now tracked or excluded)
+            missing.pop(rel, None)
+            continue
+        if one_way(cfg, rel):
+            # gone here under a root another PC writes: never a deletion of its own. Forgotten, so the writer's
+            # version comes back with the import (a one-way copy mends itself)
+            del entries[rel]
             missing.pop(rel, None)
             continue
         if newer := _newest_peer(e, peer_versions.get(rel, [])):
@@ -488,24 +515,32 @@ def _replace(cfg: Settings, rel: str, staged: Path | None, now: float, keep_old:
     return backup
 
 
-def _changed_since_scan(cfg: Settings, rel: str, e: dict | None) -> bool:
-    """The file was written after this run's scan (or appeared, or reappeared): never replace it on old facts."""
+def _changed_since_scan(cfg: Settings, rel: str, e: dict | None, held: list | None = None) -> bool:
+    """The file was written after this run's scan (or appeared, or reappeared): never replace it on old facts. held:
+    the scan's record of a local change it did not make a version of (held_local)."""
     try:
         st = (cfg.home / rel).stat()
     except OSError:
-        return e is not None and not e["del"]  # the scan saw it; now it is gone
+        return (e is not None and not e["del"]) or held is not None  # the scan saw it; now it is gone
+    if held is not None:
+        return st.st_size != held[0] or st.st_mtime_ns != held[1]
     return e is None or e["del"] or st.st_size != e["size"] or st.st_mtime_ns != e["mt"]
 
 
-def _peer_versions(peer_notes: dict[str, dict | None]) -> dict[str, list[dict]]:
-    """Per path, the version each readable note lists (in MACHINES order); entries that cannot be read are left out."""
+def _peer_versions(peer_notes: dict[str, dict | None], cfg: Settings | None = None) -> dict[str, list[dict]]:
+    """Per path, the version each readable note lists (in MACHINES order); entries that cannot be read are left out.
+    With cfg: under a ruled root only versions its writer made (ROOT_RULES: one-way; a version another PC made there
+    before the rule is never taken, on any PC)."""
     found: dict[str, list[dict]] = {}
     for note in peer_notes.values():
         for rel, raw in ((note or {}).get("files") or {}).items():
             try:
-                found.setdefault(rel, []).append(_version(raw))
+                v = _version(raw)
             except (IndexError, TypeError, KeyError):
                 continue
+            if cfg is not None and (writer := writer_of(cfg, rel)) is not None and v["m"] != writer:
+                continue
+            found.setdefault(rel, []).append(v)
     return found
 
 
@@ -552,14 +587,15 @@ def import_from_peers(cfg: Settings, state: dict, peer_notes: dict[str, dict | N
     """checkpoint: called after each file written (taken or deleted) and recorded in the state (Checkpoint)."""
     res = ImportResult()
     entries, unstable = state["files"], set(state["unstable"])
+    held_local = state.setdefault("held_local", {})
     candidates = []
     managed = _managed_folders(cfg)
     held_by_syncthing, excluded = 0, []
-    for rel, versions in _peer_versions(peer_notes).items():
+    for rel, versions in _peer_versions(peer_notes, cfg).items():
         if not _safe_rel(cfg, rel):
             res.skipped.append(f"{rel!r}: not inside a synced folder on this PC, ignored")
             continue
-        if skipped(rel):  # this PC's own rules say it is not data (an older tool elsewhere may still send it)
+        if _not_data(cfg, rel):  # this PC's own rules say it is not data (an older tool elsewhere may still send it)
             excluded.append(rel)
             continue
         if managed and _under(cfg.home / rel, managed):
@@ -585,8 +621,10 @@ def import_from_peers(cfg: Settings, state: dict, peer_notes: dict[str, dict | N
         if repo and rel not in allowed:
             res.skipped.append(f"{rel}: tracked by Git on this PC, left to Git")
             continue
-        # a clash: this PC's copy holds a change of its own that the incoming version was not made from
-        clash = e is not None and not e["del"] and e["vv"].get(cfg.machine, 0.0) > p["vv"].get(cfg.machine, 0.0)
+        # a clash: this PC's copy holds a change of its own that the incoming version was not made from (or a local
+        # change under a root this PC does not write, held_local: never sent, so the writer's version wins)
+        clash = (e is not None and not e["del"] and e["vv"].get(cfg.machine, 0.0) > p["vv"].get(cfg.machine, 0.0)
+                 ) or rel in held_local
         if p["del"]:
             deletes.append((rel, p, clash))
             continue
@@ -613,7 +651,7 @@ def import_from_peers(cfg: Settings, state: dict, peer_notes: dict[str, dict | N
     state["held_deletions"] = sorted(rel for rel, _, _ in held)  # the launcher names them (older tools keep it)
     res.held_from = sorted({p["m"] for _, p, _ in held})
     for rel, p, clash, staged in takes:
-        if _changed_since_scan(cfg, rel, entries.get(rel)):
+        if _changed_since_scan(cfg, rel, entries.get(rel), held_local.get(rel)):
             res.skipped.append(f"{rel}: changed on this PC during this run, next run decides")
             continue
         try:
@@ -624,13 +662,14 @@ def import_from_peers(cfg: Settings, state: dict, peer_notes: dict[str, dict | N
         st = (cfg.home / rel).stat()
         entries[rel] = {"h": p["h"], "t": p["t"], "m": p["m"], "vv": dict(p["vv"]), "del": False,
                         "size": st.st_size, "mt": st.st_mtime_ns}
+        held_local.pop(rel, None)
         res.taken += 1
         if clash:
             _record_clash(state, res, rel, p, backup, now)
         if checkpoint:
             checkpoint()
     for rel, p, clash in deletes:
-        if _changed_since_scan(cfg, rel, entries.get(rel)):
+        if _changed_since_scan(cfg, rel, entries.get(rel), held_local.get(rel)):
             res.skipped.append(f"{rel}: changed on this PC during this run, next run decides")
             continue
         try:
@@ -639,6 +678,7 @@ def import_from_peers(cfg: Settings, state: dict, peer_notes: dict[str, dict | N
             res.skipped.append(f"{rel}: could not delete, in use? ({err.strerror or err})")
             continue
         entries[rel] = {"h": None, "t": p["t"], "m": p["m"], "vv": dict(p["vv"]), "del": True, "size": 0, "mt": 0}
+        held_local.pop(rel, None)
         res.deleted += 1
         state["deleted_today"] = {"day": day, "n": done_today + res.deleted}  # a saved state counts it too
         if clash:
@@ -656,8 +696,8 @@ def pending_from_peers(cfg: Settings, state: dict, peer_notes: dict[str, dict | 
     folders, excluded here, delivered by this PC's own Syncthing folders, tracked by Git here). The version's "m" is
     the PC that made it. Read only (no merge into this PC's state). For the launcher, before a daily task starts."""
     managed, found = _managed_folders(cfg), []
-    for rel, versions in _peer_versions(peer_notes).items():
-        if _repo_of(cfg, rel) not in repos or not _safe_rel(cfg, rel) or skipped(rel):
+    for rel, versions in _peer_versions(peer_notes, cfg).items():
+        if _repo_of(cfg, rel) not in repos or not _safe_rel(cfg, rel) or _not_data(cfg, rel):
             continue
         if managed and _under(cfg.home / rel, managed):
             continue
@@ -729,11 +769,13 @@ def refresh_outbox(cfg: Settings, state: dict, peer_notes: dict[str, dict | None
             quiet[maker] = now - seen > RELAY_AFTER_H * 3600
         return quiet[maker]
 
-    unstable = set(state["unstable"])
+    unstable, held_local = set(state["unstable"]), state.get("held_local") or {}
     wanted: dict[str, dict] = {}
     for rel, e in state["files"].items():
         if e["del"] or rel in unstable or not sends(e["m"]):
             continue
+        if one_way(cfg, rel) and (e["m"] == cfg.machine or rel in held_local):
+            continue  # under a root another PC writes: a version of this PC's own (made before the rule) is never sent
         if not any(_lacks(files, rel, e) for files in peer_files):
             continue
         src = cfg.home / rel
@@ -851,4 +893,12 @@ def sync_data(cfg: Settings, state: dict, peer_notes: dict[str, dict | None], no
         write_note(cfg, note)
     _write_json(_alive_path(cfg, cfg.machine), {"written": now})
     save_state(cfg, state)
+    if any(rule.get("writer") == cfg.machine for rule in cfg.root_rules.values()):
+        # the writer's holdings of its roots (clean-root on the other PCs removes only what it holds byte for byte)
+        from .clean_root import publish_holdings
+
+        try:
+            res.skipped += publish_holdings(cfg, now)[:5]
+        except OSError as err:
+            res.skipped.append(f"the holdings manifest: could not write ({err.strerror or err}); next run tries again")
     return res

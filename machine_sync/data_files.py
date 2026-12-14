@@ -114,10 +114,57 @@ def _in_pg_folder(path: Path, stop: Path) -> bool:
     return False
 
 
-def data_files(cfg: Settings, strict: bool = False, also: dict[str, list[str]] | None = None) -> dict[str, Path]:
+def ruled_root(rules: dict[str, dict], rel: str) -> dict | None:
+    """The ROOT_RULES entry of the root `rel` (from home) is under, or None (a root that syncs as before)."""
+    return rules.get(rel.split("/", 1)[0]) if "/" in rel else None
+
+
+def is_shared(rule: dict, rel: str) -> bool:
+    """`rel` (from home) is one of its ruled root's shared files: under a `share` prefix, its name matching one of
+    that prefix's patterns (any case, as Windows names are)."""
+    inside = rel.split("/", 1)[1].lower()
+    name = inside.rsplit("/", 1)[-1]
+    return any(inside.startswith(prefix.lower()) and any(fnmatch.fnmatchcase(name, pat.lower()) for pat in pats)
+               for prefix, pats in (rule.get("share") or {}).items())
+
+
+def not_shared(rules: dict[str, dict], rel: str) -> bool:
+    """`rel` is under a ruled root but not one of its shared files: not sync data on any PC (ROOT_RULES)."""
+    rule = ruled_root(rules, rel)
+    return rule is not None and not is_shared(rule, rel)
+
+
+def one_way(cfg: Settings, rel: str) -> bool:
+    """`rel` is under a ruled root this PC does not write: its versions come only from the writer, and this PC's own
+    changes there are never sent (ROOT_RULES, 15 Dec 2026)."""
+    rule = ruled_root(cfg.root_rules, rel)
+    return rule is not None and rule.get("writer") != cfg.machine
+
+
+def writer_of(cfg: Settings, rel: str) -> str | None:
+    rule = ruled_root(cfg.root_rules, rel)
+    return rule.get("writer") if rule else None
+
+
+def root_files(cfg: Settings, top: str, also: dict[str, list[str]] | None = None) -> dict[str, Path]:
+    """Every data file (by the skip rules, ROOT_RULES not applied) under the plain root `top`: path from home ->
+    absolute path."""
+    found: dict[str, Path] = {}
+    root, exclude = cfg.home / top, cfg.plain_roots.get(top, [])
+    if root.exists():
+        for rel in _walk(root, cfg.home, also):
+            if not any(rel.startswith(f"{top}/{x}/") for x in exclude):
+                found[rel] = cfg.home / rel
+    return found
+
+
+def data_files(cfg: Settings, strict: bool = False, also: dict[str, list[str]] | None = None,
+               shared_only: bool = False) -> dict[str, Path]:
     """Relative POSIX path (from home) -> absolute path, for every data file on this PC. `strict` (the vault): a
     repo whose files Git cannot list raises RuntimeError, rather than leaving its data out. `also` (the vault's
-    VAULT_ALSO): files kept although the sync skips them."""
+    VAULT_ALSO): files kept although the sync skips them. `shared_only` (the sync's scan): under a root with a
+    ROOT_RULES entry only its shared files; without it (the vault, the writer's holdings) the whole root, so the
+    vault's file set never shrinks because of those rules."""
     found: dict[str, Path] = {}
     for repo in cfg.repos:
         root = cfg.repo_path(repo)
@@ -142,12 +189,11 @@ def data_files(cfg: Settings, strict: bool = False, also: dict[str, list[str]] |
             for rel in rels:
                 if rel not in tracked:
                     found[f"{repo}/{rel}"] = root / rel
-    for top, exclude in cfg.plain_roots.items():
-        root = cfg.home / top
-        if root.exists():
-            for rel in _walk(root, cfg.home, also):
-                if not any(rel.startswith(f"{top}/{x}/") for x in exclude):
-                    found[rel] = cfg.home / rel
+    for top in cfg.plain_roots:
+        rule = cfg.root_rules.get(top) if shared_only else None
+        for rel, path in root_files(cfg, top, also).items():
+            if rule is None or is_shared(rule, rel):
+                found[rel] = path
     return found
 
 

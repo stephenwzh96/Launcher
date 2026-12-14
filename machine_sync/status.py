@@ -71,6 +71,11 @@ def render(cfg: Settings, now: datetime, results: list[RepoResult], res: ImportR
     lines += [_clash_line(c, cfg.machine) for c in state["clashes"] if c["when"] > day_ago]
     for machine, note in notes.items():
         lines += [_clash_line(c, machine) for c in (note or {}).get("clashes", []) if c.get("when", 0) > day_ago]
+    if held := state.get("held_local"):
+        tops = sorted({rel.split("/", 1)[0] for rel in held})
+        lines.append(f"  {len(held)} local changes under {', '.join(tops)} not sent: only the "
+                     f"{' / '.join(sorted({cfg.root_rules.get(t, {}).get('writer', '?') for t in tops}))} writes "
+                     f"there; its next version replaces them (this PC's copy kept in backup), e.g. {sorted(held)[0]}")
     lines += [f"  not taken: {s}" for s in res.skipped[:5]]
     if len(res.skipped) > 5:
         lines.append(f"  not taken: {len(res.skipped) - 5} more")

@@ -1,5 +1,5 @@
 """python -m machine_sync run [--allow-deletes] [--update-frozen] | status | selftest | install --machine NAME |
-vault init|status|backup|verify|list|restore|restore-git|check-manifest"""
+clean-root ROOT [--apply] | vault init|status|backup|verify|list|restore|restore-git|check-manifest"""
 from __future__ import annotations
 
 import argparse
@@ -9,7 +9,7 @@ import sys
 from .settings import MACHINES, Settings
 
 MODULES = ("settings", "gitops", "code_sync", "data_files", "data_sync", "procs", "daily", "claims", "status",
-           "selfupdate", "install", "runlock", "runner", "startcheck", "vault", "vault_backup")
+           "selfupdate", "install", "runlock", "runner", "startcheck", "vault", "vault_backup", "clean_root")
 
 
 def selftest() -> int:
@@ -74,6 +74,12 @@ def _dry_run() -> None:
         raise AssertionError("selftest: which version is newer")
     if not skipped("Trend/live/.staging/x.json") or skipped("Trend/data/x.csv"):
         raise AssertionError("selftest: what counts as data")
+    from .data_files import not_shared
+    from .settings import ROOT_RULES
+
+    if not not_shared(ROOT_RULES, "MarcoSynegy/data/x.csv") or not_shared(ROOT_RULES, "MarcoSynegy/shadow/a.py") \
+            or not_shared(ROOT_RULES, "Trend/data/x.csv"):
+        raise AssertionError("selftest: what a ruled root shares (ROOT_RULES)")
     task = {"id": "sod", "cmd": ["python.exe", "C:/x/tools/daily_cycle.py"]}
     if running_tasks([task], [Proc(1, None, "python tools/daily_cycle.py")]) != {"sod"}:
         raise AssertionError("selftest: a running daily task")
@@ -96,6 +102,10 @@ def main(argv: list[str] | None = None) -> int:
                                                    "files the other PC deleted before this tool existed; dry run "
                                                    "without --apply")
     adopt.add_argument("--apply", action="store_true")
+    clean = sub.add_parser("clean-root", help="on a PC that is not a ruled root's writer (ROOT_RULES): remove what "
+                                              "the writer holds byte for byte; dry run without --apply")
+    clean.add_argument("root")
+    clean.add_argument("--apply", action="store_true")
     ins = sub.add_parser("install", help="install on this PC and register the task")
     ins.add_argument("--machine", required=True, choices=MACHINES)
     ins.add_argument("--no-register", action="store_true")
@@ -146,6 +156,20 @@ def main(argv: list[str] | None = None) -> int:
             _say(f"{n:5}  {folder}")
         _say(f"{len(paths)} files {'moved to ' + str(cfg.sync_dir / 'backup') if a.apply else 'would be moved (dry run)'}")
         return 0
+    if a.cmd == "clean-root":
+        from . import runlock
+        from .clean_root import clean_root
+
+        if not runlock.acquire(cfg.sync_dir, wait_s=120):
+            _say("a sync run is in progress; try again in a minute")
+            return 1
+        try:
+            code, lines = clean_root(cfg, a.root, a.apply)
+        finally:
+            runlock.release(cfg.sync_dir)
+        for line in lines:
+            _say(line)
+        return code
     if a.cmd == "status":
         _say((cfg.sync_dir / "sync_status.txt").read_text(encoding="utf-8"))
         return 0
