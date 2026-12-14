@@ -235,7 +235,7 @@ class HoldingsTest(RootRulesCase):
         self.assertIn(f"{MS}/data/new.csv", read_holdings(self.desk, "desktop", MS)["files"])
 
 
-class CleanRootTest(RootRulesCase):
+class CleanRootCase(RootRulesCase):
     def setUp(self) -> None:
         super().setUp()
         same = ["data/same.csv", "data/deep/a/b.parquet", "notes/same.md", "README.md"]
@@ -264,6 +264,8 @@ class CleanRootTest(RootRulesCase):
         root = cfg.home / MS
         return {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
 
+
+class CleanRootTest(CleanRootCase):
     def test_refused_on_the_writer(self) -> None:
         code, lines = clean_root(self.desk, MS, apply=True, now=self.clock)
         self.assertEqual(code, 1)
@@ -277,9 +279,9 @@ class CleanRootTest(RootRulesCase):
         self.assertEqual(self.all_files(self.lap), self.lap_files_before)
 
     def test_refused_with_a_stale_or_missing_manifest(self) -> None:
-        code, lines = clean_root(self.lap, MS, apply=True, now=self.clock + 49 * 3600)
+        code, lines = clean_root(self.lap, MS, apply=True, now=self.clock + 4 * 3600)  # not confirmed for 4 h
         self.assertEqual(code, 1)
-        self.assertIn("h old", lines[0])
+        self.assertIn("last confirmed its holdings 4.0 h ago", lines[0])
         holdings_path(self.lap, "desktop", MS).unlink()
         code, lines = clean_root(self.lap, MS, apply=True, now=self.clock)
         self.assertEqual(code, 1)
@@ -291,6 +293,7 @@ class CleanRootTest(RootRulesCase):
         self.assertEqual(code, 0, lines)
         self.assertEqual(self.all_files(self.lap), self.lap_files_before)
         self.assertTrue((self.lap.home / MS / "empty" / "inner").is_dir())
+        self.assertIn("would remove 4 files", "\n".join(lines))
         text = "\n".join(lines)
         self.assertIn("dry run", text)
         self.assertIn(f"{MS}/data", text)
@@ -338,6 +341,159 @@ class CleanRootTest(RootRulesCase):
         for rel in SHARED:
             if rel.startswith("shadow/"):
                 self.assertTrue(self.has(self.lap, rel), rel)
+
+
+class ReviewFixesTest(CleanRootCase):
+    """The review of 7da0e82 (15 Dec 2026): five findings, one test each (or more)."""
+
+    def apply(self, **kw):
+        code, lines = clean_root(self.lap, MS, apply=True, now=self.clock, **kw)
+        self.assertEqual(code, 0, lines)
+        return lines
+
+    # 1. unpushed work outside branches, linked worktrees, stashes
+    def test_repos_with_work_only_in_a_tag_a_detached_head_a_worktree_or_a_stash_are_kept(self) -> None:
+        repos = self.lap.home / MS / "repos"
+        tagged, detached, linked, stashed = (clone(make_origin(self.tmp, n), repos / n)
+                                             for n in ("tagged", "detached", "linked", "stashed"))
+        run(tagged, "checkout", "--detach")
+        commit(tagged, "t.txt", "tag only")
+        run(tagged, "tag", "keep-me")
+        run(tagged, "checkout", "main")
+        run(detached, "checkout", "--detach")
+        commit(detached, "d.txt", "detached only")
+        run(linked, "worktree", "add", str(self.tmp / "elsewhere_wt"), "-b", "side")
+        (stashed / "README.md").write_text("stash me")
+        run(stashed, "stash")
+        self.apply()
+        for repo in (tagged, detached, linked, stashed):
+            self.assertTrue((repo / ".git").is_dir(), repo.name)
+        report = next(self.lap.sync_dir.glob(f"clean_root_{MS}_*.txt")).read_text()
+        self.assertIn("repos/linked/\t", report)
+        self.assertIn("linked worktrees", report)
+        self.assertFalse((repos / "clean").exists())
+
+    # 2. the writer confirms its holdings every refresh; files are hashed again right before deletion
+    def test_the_writer_confirms_unchanged_holdings_every_refresh(self) -> None:
+        first = read_holdings(self.desk, "desktop", MS)
+        self.clock += 3600
+        self.pc_run(self.desk)
+        again = read_holdings(self.desk, "desktop", MS)
+        self.assertEqual(again["files"], first["files"])
+        self.assertGreater(again["checked_utc"], first["checked_utc"] + 3000)
+
+    def test_a_file_changed_after_planning_is_kept(self) -> None:
+        from unittest import mock
+
+        from machine_sync import clean_root as cr
+
+        plan_clean = cr.plan_clean
+
+        def plan_then_edit(*args):
+            plan = plan_clean(*args)
+            self.write(self.lap, "data/same.csv", "edited after the plan")
+            return plan
+
+        with mock.patch.object(cr, "plan_clean", plan_then_edit):
+            self.apply()
+        self.assertEqual(self.read(self.lap, "data/same.csv"), "edited after the plan")
+        self.assertFalse(self.has(self.lap, "notes/same.md"))
+        report = next(self.lap.sync_dir.glob(f"clean_root_{MS}_*.txt")).read_text()
+        self.assertIn(f"{MS}/data/same.csv\t", report)
+        self.assertIn("changed since planning", report)
+
+    # 3. the holdings refresh has a budget, saves its cache as it goes, never publishes half a manifest
+    def test_a_refresh_over_budget_keeps_the_old_manifest_and_goes_on_next_run(self) -> None:
+        from machine_sync.clean_root import publish_holdings
+
+        before = holdings_path(self.desk, "desktop", MS).read_bytes()
+        for i in range(5):
+            self.write(self.desk, f"data/more/{i}.csv", f"more {i}")
+        self.clock += 3600
+        lines = publish_holdings(self.desk, self.clock, budget_s=0)  # stops after one file
+        self.assertIn("budget", lines[-1])
+        self.assertEqual(holdings_path(self.desk, "desktop", MS).read_bytes(), before)
+        for _ in range(5):
+            if not publish_holdings(self.desk, self.clock, budget_s=0):
+                break
+        self.assertEqual(sorted(r for r in read_holdings(self.desk, "desktop", MS)["files"] if "/more/" in r),
+                         [f"{MS}/data/more/{i}.csv" for i in range(5)])
+
+    def test_a_refresh_killed_midway_keeps_what_it_hashed(self) -> None:
+        from unittest import mock
+
+        from machine_sync import clean_root as cr
+
+        for i in range(5):
+            self.write(self.desk, f"data/more/{i}.csv", f"more {i}")
+        cache = self.desk.sync_dir / f"holdings_{MS}.json"
+        cache.unlink()  # a first pass
+        holdings_path(self.desk, "desktop", MS).unlink()
+        calls = {"n": 0}
+
+        def dies_on_the_fourth(path):
+            calls["n"] += 1
+            if calls["n"] == 4:
+                raise KeyboardInterrupt("the task's time limit")
+            return hash_file(path)
+
+        with mock.patch.object(cr, "hash_file", dies_on_the_fourth), \
+                mock.patch.object(cr, "HOLDINGS_CHECKPOINT_FILES", 1):
+            with self.assertRaises(KeyboardInterrupt):
+                cr.publish_holdings(self.desk, self.clock + 3600)
+        self.assertEqual(len(json.loads(cache.read_text())["files"]), 3)
+        self.assertFalse(holdings_path(self.desk, "desktop", MS).exists())  # never half a manifest
+
+    # 5. the run lock only for the deletions, the plan checked again under it
+    def test_the_plan_runs_without_the_lock_and_apply_waits_for_it(self) -> None:
+        from machine_sync import runlock
+
+        self.assertTrue(runlock.acquire(self.lap.sync_dir))
+        try:
+            code, lines = clean_root(self.lap, MS, apply=False, now=self.clock)
+            self.assertEqual(code, 0, lines)
+            code, lines = clean_root(self.lap, MS, apply=True, now=self.clock, lock_wait_s=0)
+            self.assertEqual(code, 1)
+            self.assertIn("run lock", lines[0])
+        finally:
+            runlock.release(self.lap.sync_dir)
+        self.assertEqual(self.all_files(self.lap), self.lap_files_before)
+
+    def test_a_manifest_gone_stale_while_planning_stops_the_deletions(self) -> None:
+        from unittest import mock
+
+        from machine_sync import clean_root as cr
+
+        plan_clean = cr.plan_clean
+
+        def plan_then_age(*args):
+            plan = plan_clean(*args)
+            path = holdings_path(self.lap, "desktop", MS)
+            doc = read_holdings(self.lap, "desktop", MS)
+            doc["checked_utc"] -= 10 * 3600
+            with gzip.open(path, "wt", encoding="utf-8") as f:
+                json.dump(doc, f)
+            return plan
+
+        with mock.patch.object(cr, "plan_clean", plan_then_age):
+            code, lines = clean_root(self.lap, MS, apply=True, now=self.clock)
+        self.assertEqual(code, 1)
+        self.assertIn("before deleting anything", lines[0])
+        self.assertEqual(self.all_files(self.lap), self.lap_files_before)
+
+
+class StuckSharedTest(RootRulesCase):
+    # 4. a shared file whose newest version a non-writer made before the rule
+    def test_the_writer_restamps_it_so_it_reaches_the_other_pcs(self) -> None:
+        old_desk, old_lap = self.pcs(rules={})
+        self.write(old_lap, "shadow/b.py", "made on the laptop before the rule")
+        self.cycle(old_lap, old_desk)
+        self.assertEqual(read_note(old_desk, "desktop")["files"][f"{MS}/shadow/b.py"][2], "laptop")
+        (self.lap.home / MS / "shadow" / "b.py").unlink()  # the laptop loses its copy after the update
+        self.cycle()
+        self.assertEqual(read_note(self.desk, "desktop")["files"][f"{MS}/shadow/b.py"][2], "desktop")
+        self.assertEqual(self.read(self.lap, "shadow/b.py"), "made on the laptop before the rule")
+        self.assertEqual(self.read(self.desk, "shadow/b.py"), "made on the laptop before the rule")
 
 
 if __name__ == "__main__":

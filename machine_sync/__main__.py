@@ -157,16 +157,9 @@ def main(argv: list[str] | None = None) -> int:
         _say(f"{len(paths)} files {'moved to ' + str(cfg.sync_dir / 'backup') if a.apply else 'would be moved (dry run)'}")
         return 0
     if a.cmd == "clean-root":
-        from . import runlock
         from .clean_root import clean_root
 
-        if not runlock.acquire(cfg.sync_dir, wait_s=120):
-            _say("a sync run is in progress; try again in a minute")
-            return 1
-        try:
-            code, lines = clean_root(cfg, a.root, a.apply)
-        finally:
-            runlock.release(cfg.sync_dir)
+        code, lines = clean_root(cfg, a.root, a.apply)  # takes the run lock itself, for the deletions only
         for line in lines:
             _say(line)
         return code

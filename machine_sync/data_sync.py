@@ -373,6 +373,14 @@ def scan(cfg: Settings, state: dict, now: float, frozen_repos: set[str] = frozen
         vv = _bump(e["vv"] if e else {}, cfg.machine, stamp)
         entries[rel] = {"h": h, "t": stamp, "m": cfg.machine, "vv": vv, "del": False,
                         "size": st.st_size, "mt": st.st_mtime_ns}
+    for rel in files:
+        # the writer of a ruled root holds a shared file whose version another PC made before the rule: the other
+        # PCs take only the writer's versions, so it would never reach them. Stamped as the writer's own (review,
+        # 15 Dec 2026)
+        e = entries.get(rel)
+        if e and not e["del"] and e["m"] != cfg.machine and writer_of(cfg, rel) == cfg.machine \
+                and rel not in unstable:
+            e.update(t=now, m=cfg.machine, vv=_bump(e["vv"], cfg.machine, now))
     for rel, e in list(entries.items()):
         if _not_data(cfg, rel):  # no longer data by this PC's rules (a rule added since): forgotten, never a deletion
             del entries[rel]

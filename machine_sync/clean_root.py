@@ -5,10 +5,13 @@ Holdings: the writer lists every file it holds under the root by the old data ru
 plus VAULT_ALSO, ROOT_RULES not applied) with size and hash, in its outbox's _state folder (gzip JSON), so the other
 PCs can tell which of their copies the desktop has byte for byte. Secrets are never data, so never listed.
 
-clean-root (never on the writer): a file goes only when the writer's manifest (less than CLEAN_MANIFEST_MAX_H old)
-holds the same path with the same size and hash; shared files, secrets and links are never touched; regenerable
-folders go outright; a nested Git repo goes whole only when clean, stash-free, fully pushed and its ignored files are
-all on the writer. Everything kept is listed in MachineSync/clean_root_<root>_<date>.txt. Nothing is ever sent."""
+clean-root (never on the writer): a file goes only when the writer's manifest (confirmed by the writer within
+CLEAN_CHECKED_MAX_H) holds the same path with the same size and hash, checked again right before it is deleted;
+shared files, secrets and links are never touched; regenerable folders go outright; a nested Git repo goes whole
+only when clean, stash-free, without linked worktrees, every commit on a remote (any ref, detached HEAD included)
+and its ignored files all on the writer. The plan (hashing, Git checks) runs without the sync's run lock; only the
+deletions take it, after checking the plan again. Everything kept is listed in
+MachineSync/clean_root_<root>_<date>.txt. Nothing is ever sent."""
 from __future__ import annotations
 
 import gzip
@@ -24,8 +27,9 @@ from pathlib import Path
 
 from .data_files import SECRET_FILE, hash_file, is_shared, root_files
 from .gitops import git
-from .settings import (CLEAN_MANIFEST_MAX_H, HOLDINGS_EVERY_MIN, HOLDINGS_REWRITE_H, STABLE_S, VAULT_ALSO,
-                       Settings)
+from . import runlock
+from .settings import (CLEAN_CHECKED_MAX_H, HOLDINGS_BUDGET_S, HOLDINGS_CHECKPOINT_FILES, HOLDINGS_CHECKPOINT_S,
+                       HOLDINGS_EVERY_MIN, STABLE_S, VAULT_ALSO, Settings)
 
 HOLDINGS_FORMAT = 1
 REGENERABLE = {".venv", "__pycache__", ".pytest_cache"}  # and *.egg-info: rebuilt by the tools that made them
@@ -45,10 +49,21 @@ def read_holdings(cfg: Settings, machine: str, top: str) -> dict | None:
     return doc if isinstance(doc, dict) and isinstance(doc.get("files"), dict) else None
 
 
-def publish_holdings(cfg: Settings, now: float) -> list[str]:
+def _write_cache(path: Path, doc: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".msync-tmp")
+    tmp.write_text(json.dumps(doc), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def publish_holdings(cfg: Settings, now: float, budget_s: float | None = None) -> list[str]:
     """On the writer of a ruled root: refresh its holdings (at most every HOLDINGS_EVERY_MIN; only changed files are
-    hashed again, from a cache in MachineSync) and rewrite the manifest when they changed or it is HOLDINGS_REWRITE_H
-    old. Returns error lines (never raises for one file)."""
+    hashed again, from a cache in MachineSync) and rewrite the manifest each refresh, so its `checked_utc` says when
+    the writer last confirmed it (clean-root refuses one not confirmed within CLEAN_CHECKED_MAX_H). A refresh that
+    runs past `budget_s` (HOLDINGS_BUDGET_S) stops cleanly: the old manifest stays (never one half built) and the
+    next run goes on from the cache, which is saved every HOLDINGS_CHECKPOINT_FILES files or _S seconds, so a run
+    killed mid-way (the task's time limit on a first 6 GB pass) still keeps what it hashed. Returns error lines."""
+    budget_s = HOLDINGS_BUDGET_S if budget_s is None else budget_s
     errors: list[str] = []
     for top, rule in cfg.root_rules.items():
         if rule.get("writer") != cfg.machine or top not in cfg.plain_roots:
@@ -58,38 +73,47 @@ def publish_holdings(cfg: Settings, now: float) -> list[str]:
             cache = json.loads(cache_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             cache = {}
-        published = float(cache.get("published") or 0.0)
         out = holdings_path(cfg, cfg.machine, top)
-        if now - float(cache.get("built") or 0.0) < HOLDINGS_EVERY_MIN * 60 and out.exists() \
-                and now - published < HOLDINGS_REWRITE_H * 3600:
+        if now - float(cache.get("built") or 0.0) < HOLDINGS_EVERY_MIN * 60 and out.exists():
             continue
-        old = cache.get("files") or {}
+        hashes: dict[str, list] = dict(cache.get("files") or {})  # every hash known, kept across stopped runs
         files: dict[str, list] = {}
+        started = saved = time.monotonic()
+        since_save, stopped = 0, False
         for rel, path in root_files(cfg, top, VAULT_ALSO).items():
             try:
                 st = path.stat()
                 if now - st.st_mtime < STABLE_S:
                     continue  # still being written: listed next time (a file not listed is only ever kept)
-                was = old.get(rel)
+                was = hashes.get(rel)
                 if was and was[0] == st.st_size and was[1] == st.st_mtime_ns:
                     files[rel] = was
-                else:
-                    files[rel] = [st.st_size, st.st_mtime_ns, hash_file(path)]
+                    continue
+                files[rel] = hashes[rel] = [st.st_size, st.st_mtime_ns, hash_file(path)]
             except OSError as err:
                 errors.append(f"{rel}: could not read for the holdings ({err.strerror or err})")
+                continue
+            since_save += 1
+            if since_save >= HOLDINGS_CHECKPOINT_FILES or time.monotonic() - saved >= HOLDINGS_CHECKPOINT_S:
+                _write_cache(cache_path, {**cache, "files": hashes})
+                saved, since_save = time.monotonic(), 0
+            if time.monotonic() - started >= budget_s:
+                stopped = True
+                break
+        if stopped:
+            _write_cache(cache_path, {**cache, "files": hashes})  # "built" unchanged: the next run goes on
+            errors.append(f"{top}: the holdings refresh used its {budget_s:.0f} s budget ({len(hashes):,} files "
+                          "hashed so far); the previous manifest stays, the next run goes on")
+            continue
         listed = {rel: [v[0], v[2]] for rel, v in files.items()}
-        digest = hashlib.sha256(json.dumps(listed, sort_keys=True).encode()).hexdigest()
-        if digest != cache.get("digest") or now - published >= HOLDINGS_REWRITE_H * 3600 or not out.exists():
-            doc = {"format": HOLDINGS_FORMAT, "machine": cfg.machine, "root": top, "written": now, "files": listed}
-            out.parent.mkdir(parents=True, exist_ok=True)
-            tmp = out.with_name(out.name + ".msync-tmp")
-            with open(tmp, "wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as gz:
-                gz.write(json.dumps(doc, separators=(",", ":"), sort_keys=True).encode("utf-8"))
-            os.replace(tmp, out)
-            published = now
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        cache_path.write_text(json.dumps({"built": now, "published": published, "digest": digest, "files": files}),
-                              encoding="utf-8")
+        doc = {"format": HOLDINGS_FORMAT, "machine": cfg.machine, "root": top, "written": now,
+               "checked_utc": now, "files": listed}
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_name(out.name + ".msync-tmp")
+        with open(tmp, "wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as gz:
+            gz.write(json.dumps(doc, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+        os.replace(tmp, out)
+        _write_cache(cache_path, {"built": now, "files": files})
     return errors
 
 
@@ -146,6 +170,14 @@ def _held(cfg: Settings, rel: str, manifest: dict) -> str | None:
 
 def _repo_verdict(cfg: Settings, repo: Path, rule: dict, manifest: dict) -> str | None:
     """None when the nested repo may go whole; else why it is kept."""
+    dot_git = repo / ".git"
+    if not dot_git.is_dir():
+        return "a linked worktree or submodule (.git is a file)"
+    try:
+        if any((dot_git / "worktrees").iterdir()):
+            return "a Git repo with linked worktrees"
+    except OSError:
+        pass  # no worktrees folder
     for dirpath, dirnames, filenames in os.walk(repo):
         dirnames[:] = [d for d in dirnames if d != ".git" and not _is_link(Path(dirpath) / d)]
         for name in filenames:
@@ -157,7 +189,8 @@ def _repo_verdict(cfg: Settings, repo: Path, rule: dict, manifest: dict) -> str 
     stash = git(repo, "stash", "list", timeout=60)
     if stash.returncode or stash.stdout.strip():
         return "a Git repo with a stash"
-    unpushed = git(repo, "log", "--branches", "--not", "--remotes", "--oneline", timeout=120)
+    # every ref (tags, a detached HEAD, worktree HEADs), not only branches (review, 15 Dec 2026)
+    unpushed = git(repo, "log", "--all", "--not", "--remotes", "--oneline", timeout=120)
     if unpushed.returncode or unpushed.stdout.strip():
         return "a Git repo with commits not pushed"
     # its ignored files are not in the remote: each must be on the writer (regenerable folders aside)
@@ -251,8 +284,27 @@ def _top_folder(rel: str, top: str) -> str:
     return "/".join(parts[:2]) if len(parts) > 2 or (len(parts) == 2 and rel.endswith("/")) else top
 
 
-def clean_root(cfg: Settings, top: str, apply: bool, now: float | None = None) -> tuple[int, list[str]]:
-    """(exit code, lines to print). The caller holds the sync's run lock."""
+def _manifest(cfg: Settings, top: str, writer: str, now: float) -> tuple[dict | None, str | None]:
+    """(the writer's holdings, why they cannot be used now or None)."""
+    doc = read_holdings(cfg, writer, top)
+    if doc is None:
+        return None, f"no holdings manifest from the {writer} ({holdings_path(cfg, writer, top)})"
+    if doc.get("machine") != writer or doc.get("root") != top:
+        return doc, "the holdings manifest is not the writer's for this root"
+    try:
+        checked = float(doc.get("checked_utc"))
+    except (TypeError, ValueError):
+        return doc, f"the {writer}'s holdings manifest has no check time (an older tool wrote it)"
+    if now - checked > CLEAN_CHECKED_MAX_H * 3600:
+        return doc, (f"the {writer} last confirmed its holdings {(now - checked) / 3600:.1f} h ago (more than "
+                     f"{CLEAN_CHECKED_MAX_H} h): a file it deleted or moved since may be the last copy")
+    return doc, None
+
+
+def clean_root(cfg: Settings, top: str, apply: bool, now: float | None = None,
+               lock_wait_s: float = 120) -> tuple[int, list[str]]:
+    """(exit code, lines to print). Plans without the sync's run lock; with apply, takes it (waiting up to
+    lock_wait_s) for the deletions only, checking the manifest and every file again first."""
     now = time.time() if now is None else now
     rule = cfg.root_rules.get(top)
     if rule is None or top not in cfg.plain_roots:
@@ -262,64 +314,68 @@ def clean_root(cfg: Settings, top: str, apply: bool, now: float | None = None) -
         return 1, [f"{top}: this PC ({cfg.machine}) is its writer: clean-root runs only on the other PCs"]
     if not (cfg.home / top).is_dir():
         return 0, [f"{top}: not on this PC, nothing to do"]
-    doc = read_holdings(cfg, writer, top)
-    problem = None
-    if doc is None:
-        problem = f"no holdings manifest from the {writer} ({holdings_path(cfg, writer, top)})"
-    elif doc.get("machine") != writer or doc.get("root") != top:
-        problem = "the holdings manifest is not the writer's for this root"
-    elif now - float(doc.get("written") or 0.0) > CLEAN_MANIFEST_MAX_H * 3600:
-        age = (now - float(doc.get("written") or 0.0)) / 3600
-        problem = f"the {writer}'s holdings manifest is {age:.0f} h old (more than {CLEAN_MANIFEST_MAX_H} h)"
+    doc, problem = _manifest(cfg, top, writer, now)
     if apply and problem:
         return 1, [f"{top}: refused: {problem}; let the {writer}'s sync run and Syncthing deliver it, then retry"]
-    manifest = (doc or {}).get("files") or {}
-    plan = plan_clean(cfg, top, manifest)
+    plan = plan_clean(cfg, top, ((doc or {}).get("files") or {}) if not problem else {})
     lines = [f"clean-root {top} on the {cfg.machine} ({'APPLY' if apply else 'dry run: nothing deleted'})"]
     if problem:
         lines.append(f"  note: {problem}: every file counts as kept, and --apply is refused")
-    removed_files = removed_dirs = removed_bytes = 0
-    failed: list[tuple[str, int, str]] = []
+    done_files, done_dirs, failed, emptied = plan.files, plan.dirs, [], 0
     if apply:
-        for rel, size in plan.files:
-            path = cfg.home / rel
-            try:
+        if not runlock.acquire(cfg.sync_dir, wait_s=lock_wait_s):
+            return 1, [f"{top}: a sync run is in progress (run lock held): nothing deleted; try again in a minute"]
+        try:
+            doc, problem = _manifest(cfg, top, writer, now)
+            if problem:
+                return 1, [f"{top}: refused before deleting anything: {problem}"]
+            manifest = doc.get("files") or {}
+            done_files, done_dirs = [], []
+            for rel, size in plan.files:
+                path = cfg.home / rel
+                if (why := _held(cfg, rel, manifest)) is not None:  # hashed again: changed since the plan?
+                    failed.append((rel, size, f"changed since planning ({why})"))
+                    continue
                 try:
-                    path.unlink()
-                except PermissionError:
-                    os.chmod(path, stat.S_IWRITE)
-                    path.unlink()
-                removed_files, removed_bytes = removed_files + 1, removed_bytes + size
-            except OSError as err:
-                failed.append((rel, size, f"could not delete ({err.strerror or err})"))
-        for rel, size, _why in plan.dirs:
-            shutil.rmtree(cfg.home / rel, onexc=_force)
-            if (cfg.home / rel).exists():
-                failed.append((rel, size, "could not remove the whole folder"))
-            else:
-                removed_dirs, removed_bytes = removed_dirs + 1, removed_bytes + size
-        emptied = _remove_empty(cfg.home / top)
+                    try:
+                        path.unlink()
+                    except PermissionError:
+                        os.chmod(path, stat.S_IWRITE)
+                        path.unlink()
+                    done_files.append((rel, size))
+                except OSError as err:
+                    failed.append((rel, size, f"could not delete ({err.strerror or err})"))
+            for rel, size, why in plan.dirs:
+                if why != "regenerable" and (again := _repo_verdict(cfg, cfg.home / rel.rstrip("/"), rule,
+                                                                    manifest)) is not None:
+                    failed.append((rel, size, f"changed since planning ({again})"))
+                    continue
+                shutil.rmtree(cfg.home / rel, onexc=_force)
+                if (cfg.home / rel).exists():
+                    failed.append((rel, size, "could not remove the whole folder"))
+                else:
+                    done_dirs.append((rel, size, why))
+            emptied = _remove_empty(cfg.home / top)
+        finally:
+            runlock.release(cfg.sync_dir)
     kept = plan.kept + failed
     by_top: dict[str, list[int]] = {}
-    for rel, size in plan.files:
+    for rel, size in [*done_files, *((r, s) for r, s, _ in done_dirs)]:
         t = by_top.setdefault(_top_folder(rel, top), [0, 0, 0, 0])
         t[0], t[1] = t[0] + 1, t[1] + size
-    for rel, size, _why in plan.dirs:
-        t = by_top.setdefault(_top_folder(rel, top), [0, 0, 0, 0])
-        t[0], t[1] = t[0] + 1, t[1] + size
-    for rel, size, _why in plan.kept:
+    for rel, size, _why in kept:
         t = by_top.setdefault(_top_folder(rel, top), [0, 0, 0, 0])
         t[2], t[3] = t[2] + 1, t[3] + size
     verb = "removed" if apply else "to remove"
     lines.append(f"  {'folder':<40} {verb + ' (n, GB)':>20} {'kept (n, GB)':>20}")
     for folder, (n, b, kn, kb) in sorted(by_top.items()):
         lines.append(f"  {folder:<40} {n:>10,} {b / 1e9:>9.3f} {kn:>10,} {kb / 1e9:>9.3f}")
-    total = sum(s for _, s in plan.files) + sum(s for _, s, _ in plan.dirs)
+    total = sum(s for _, s in done_files) + sum(s for _, s, _ in done_dirs)
     if apply:
-        lines.append(f"  removed {removed_files:,} files and {removed_dirs:,} folders whole, {removed_bytes / 1e9:.3f} GB; "
+        lines.append(f"  removed {len(done_files):,} files and {len(done_dirs):,} folders whole, {total / 1e9:.3f} GB; "
                      f"{emptied:,} folders left empty removed")
     else:
-        lines.append(f"  would remove {len(plan.files):,} files and {len(plan.dirs):,} folders whole, "
+        lines.append(f"  would remove {len(done_files):,} files and {len(done_dirs):,} folders whole, "
                      f"{total / 1e9:.3f} GB")
     reasons: dict[str, list[int]] = {}
     for _rel, size, why in kept:
@@ -333,7 +389,7 @@ def clean_root(cfg: Settings, top: str, apply: bool, now: float | None = None) -
             f"({'applied' if apply else 'dry run'}); kept: path, bytes, why"]
     body += [f"{rel}\t{size}\t{why}" for rel, size, why in sorted(kept)]
     body += ["", "removed whole:" if apply else "would remove whole:"]
-    body += [f"{rel}\t{size}\t{why}" for rel, size, why in plan.dirs]
+    body += [f"{rel}\t{size}\t{why}" for rel, size, why in done_dirs]
     report.write_text("\n".join(body) + "\n", encoding="utf-8")
     lines.append(f"  report: {report}")
     return 0, lines

@@ -37,9 +37,13 @@ ROOT_RULES: dict[str, dict] = {
         "share": {"shadow/": CODE_PATTERNS, "analysis/": CODE_PATTERNS},
     },
 }
-HOLDINGS_EVERY_MIN = 60  # the writer re-lists (and re-hashes what changed in) a ruled root at most this often ...
-HOLDINGS_REWRITE_H = 12  # ... and rewrites its holdings manifest when it changed, or at least this often
-CLEAN_MANIFEST_MAX_H = 48  # clean-root --apply refuses a writer's manifest older than this
+HOLDINGS_EVERY_MIN = 60  # the writer re-lists (and re-hashes what changed in) a ruled root this often: each refresh
+# rewrites its holdings manifest with a new checked_utc
+HOLDINGS_BUDGET_S = 600  # a refresh stops cleanly after this long (a first pass hashes ~6 GB); the next run goes on
+HOLDINGS_CHECKPOINT_FILES, HOLDINGS_CHECKPOINT_S = 2000, 60  # its hash cache is saved this often meanwhile
+# clean-root --apply refuses a manifest the writer has not confirmed for this long (review, 15 Dec 2026: a file the
+# desktop deleted or moved since may be the last copy)
+CLEAN_CHECKED_MAX_H = 3
 OUTBOX_NAMES = {"laptop": "TripSync", "desktop": "DesktopSync", "vps": "VpsSync"}  # laptop: the trip sync's folder
 
 INTERVAL_MIN = 5
