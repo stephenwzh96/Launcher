@@ -41,7 +41,9 @@ SKIP_FILE = re.compile(rf"""(?ix)^(
 # MarcoSynegy/data/fx/tmp/build_check_20261212) and scratch_evidence. Copies already on other PCs stay where they are:
 # a path that stops being data leaves the state without a deletion (data_sync.scan). Bare Git repos (foo.git) stay
 # data: the ones under data/fx/raw are raw source history (ruling, 12 Dec 2026); only a folder named .git is skipped.
-SKIP_DIR_EXACT = {"scratch_evidence"}
+# work_handoff (15 Dec 2026, Stephen: "leave the hand off doc out"): the sessions' working copies, e.g.
+# MarcoSynegy/work_handoff/2026-12-14 (~70k files, 25 GB, rewritten all day). Never synced or kept by the vault.
+SKIP_DIR_EXACT = {"scratch_evidence", "work_handoff"}
 SKIP_DIR_PREFIX = ("build_check_",)
 
 

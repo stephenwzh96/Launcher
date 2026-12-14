@@ -610,20 +610,23 @@ class DataSyncTest(TempDirCase):
                     "data/scratch_evidence_v2/y.csv", "data/fx/tmp/build_check_20261212/a.csv",
                     "data/a/b/c/d/build_check_x/e/f/deep.csv", "data/scratch_evidence/x.json",
                     "data/sub/.git/config", "data/Build_Check_2/b.csv", "data/Scratch_Evidence/c.json",
-                    "scratch_evidence/q.json", "build_check_1/r.csv"):
+                    "scratch_evidence/q.json", "build_check_1/r.csv", "data/work_handoff/2026-12-14/a.csv",
+                    "data/Work_Handoff/b.md", "work_handoff/c.json", "data/work_handoff_notes.md"):
             self.write(self.lap, rel, "x")
         (self.lap.repo_path("Trend") / ".gitignore").write_text(
             "data/\n*.log\nscratch_evidence/\nbuild_check_*/\n")  # Git lists these folders on their own
         self.assertEqual(sorted(data_files(self.lap)),
                          ["Trend/data/build_check.txt", "Trend/data/my_build_check_1/z.csv", "Trend/data/ok.csv",
-                          "Trend/data/scratch_evidence_v2/y.csv"])
+                          "Trend/data/scratch_evidence_v2/y.csv", "Trend/data/work_handoff_notes.md"])
         from machine_sync.data_files import skipped
 
         for rel in ("MarcoSynegy/data/fx/tmp/build_check_20261212/a.csv", "X/scratch_evidence/a", "X/.git/HEAD",
-                    "X/BUILD_CHECK_1/a", "X/Scratch_Evidence/a", "X/a/b/c/build_check_x/d/e.csv"):
+                    "X/BUILD_CHECK_1/a", "X/Scratch_Evidence/a", "X/a/b/c/build_check_x/d/e.csv",
+                    "MarcoSynegy/work_handoff/2026-12-14/restructure/a.py", "X/Work_Handoff/a"):
             self.assertTrue(skipped(rel), rel)
         for rel in ("X/build_check.txt", "X/build_check/a.csv", "X/scratch_evidence.json", "X/gitdir/a", "X/foo.git",
-                    "X/my_build_check_1/a.csv", "X/foo.git/HEAD", "X/Foo.GIT/objects/ab/cd"):
+                    "X/my_build_check_1/a.csv", "X/foo.git/HEAD", "X/Foo.GIT/objects/ab/cd", "X/work_handoff.md",
+                    "X/my_work_handoff/a"):
             self.assertFalse(skipped(rel), rel)
 
     def test_scratch_folders_in_plain_folders_are_not_data(self) -> None:
@@ -631,7 +634,7 @@ class DataSyncTest(TempDirCase):
 
         cfg = Settings(home=self.tmp / "plain", machine="desktop", repos=(), plain_roots={"MarcoSynegy": []})
         for rel in ("data/fx/tmp/build_check_20261212/a.csv", "data/fx/tmp/kept.csv", "docs/scratch_evidence/e.md",
-                    "data/fx/raw/oecd/dbn_trees.git/HEAD"):
+                    "data/fx/raw/oecd/dbn_trees.git/HEAD", "work_handoff/2026-12-14/themes234/a.csv"):
             p = cfg.home / "MarcoSynegy" / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text("x")
