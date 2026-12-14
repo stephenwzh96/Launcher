@@ -907,6 +907,7 @@ def sync_data(cfg: Settings, state: dict, peer_notes: dict[str, dict | None], no
 
         try:
             res.skipped += publish_holdings(cfg, now)[:5]
-        except OSError as err:
-            res.skipped.append(f"the holdings manifest: could not write ({err.strerror or err}); next run tries again")
+        except Exception as err:  # noqa: BLE001 - the manifest never fails a sync run (review, 15 Dec 2026)
+            why = err.strerror if isinstance(err, OSError) and err.strerror else err
+            res.skipped.append(f"the holdings manifest: could not write ({why}); next run tries again")
     return res

@@ -326,7 +326,8 @@ def clean_root(cfg: Settings, top: str, apply: bool, now: float | None = None,
         if not runlock.acquire(cfg.sync_dir, wait_s=lock_wait_s):
             return 1, [f"{top}: a sync run is in progress (run lock held): nothing deleted; try again in a minute"]
         try:
-            doc, problem = _manifest(cfg, top, writer, now)
+            # the age is checked again at the time of deleting, not of planning (review, 15 Dec 2026)
+            doc, problem = _manifest(cfg, top, writer, max(now, time.time()))
             if problem:
                 return 1, [f"{top}: refused before deleting anything: {problem}"]
             manifest = doc.get("files") or {}
