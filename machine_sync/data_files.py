@@ -1,7 +1,7 @@
 """What counts as data: Git-ignored, non-secret files under the repos, plus the plain (non-repo) folders. Same rules
 as the trip sync, plus: PostgreSQL data folders, SQLite side files, lock files, Syncthing conflict copies, and files
 still being written (`.staging` folders, `.tmp`/`.partial`/`.part` files and folders), and scratch folders
-(`build_check_*`, `scratch_evidence`). JPMQS.txt (MarcoSynegy's DataQuery
+(`build_check_*`, `scratch_evidence`, `work_handoff`). JPMQS.txt (MarcoSynegy's DataQuery
 credentials) is a secret like `.env`: it stays on its PC."""
 from __future__ import annotations
 
